@@ -1,0 +1,22 @@
+# Compiled binaries & build artifacts
+build/
+dist/
+*.exe
+*.pdb
+*.zip
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Personal / local custom icons (kept local, never pushed to GitHub)
+assets/custom.ico
+assets/custom.png
+
+# IDE / editor files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
