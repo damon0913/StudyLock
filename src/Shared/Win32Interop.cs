@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace StudyLock.Shared
 {
@@ -8,16 +10,13 @@ namespace StudyLock.Shared
     {
         public int SessionId { get; set; }
         public string UserName { get; set; }
-        public string DomainName { get; set; }
         public int State { get; set; } // 0 = WTSActive
         public bool IsActive { get { return State == 0; } }
     }
 
     public static class Win32Interop
     {
-        public const int WTS_CURRENT_SERVER_HANDLE = 0;
-        public const int WTSUserName = 5;
-        public const int WTSDomainName = 7;
+        private const int WTSUserName = 5;
 
         public const uint MB_OK = 0x00000000;
         public const uint MB_ICONWARNING = 0x00000030;
@@ -25,6 +24,8 @@ namespace StudyLock.Shared
         public const uint MB_SETFOREGROUND = 0x00010000;
 
         private const uint DESKTOP_READOBJECTS = 0x0001;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const int FailClosedIdleSeconds = int.MaxValue / 2;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct WTS_SESSION_INFO
@@ -40,24 +41,6 @@ namespace StudyLock.Shared
         {
             public uint cbSize;
             public uint dwTime;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct RECT
-        {
-            public int Left;
-            public int Top;
-            public int Right;
-            public int Bottom;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct MONITORINFO
-        {
-            public int cbSize;
-            public RECT rcMonitor;
-            public RECT rcWork;
-            public uint dwFlags;
         }
 
         [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -105,25 +88,74 @@ namespace StudyLock.Shared
         private static extern bool CloseDesktop(IntPtr hDesktop);
 
         [DllImport("user32.dll")]
-        public static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-        [DllImport("user32.dll")]
-        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-        [DllImport("user32.dll")]
-        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-
-        [DllImport("user32.dll")]
-        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
-
-        [DllImport("user32.dll")]
         public static extern bool LockWorkStation();
 
         [DllImport("user32.dll")]
-        public static extern bool SetProcessDPIAware();
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static void EnableHighDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4)
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                {
+                    return;
+                }
+            }
+            catch { }
+
+            try { SetProcessDPIAware(); } catch { }
+        }
+
+        public static bool TryGetProcessImagePath(int pid, out string fullPath)
+        {
+            fullPath = "";
+            if (pid <= 0) return false;
+
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+                if (hProc == IntPtr.Zero) return false;
+
+                StringBuilder sb = new StringBuilder(1024);
+                uint capacity = (uint)sb.Capacity;
+                if (!QueryFullProcessImageNameW(hProc, 0, sb, ref capacity))
+                {
+                    return false;
+                }
+
+                fullPath = sb.ToString(0, (int)capacity);
+                return !string.IsNullOrWhiteSpace(fullPath);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hProc != IntPtr.Zero)
+                {
+                    CloseHandle(hProc);
+                }
+            }
+        }
 
         public static List<WtsSessionInfo> EnumerateSessions()
         {
@@ -143,22 +175,20 @@ namespace StudyLock.Shared
                 {
                     IntPtr current = new IntPtr(pSessions.ToInt64() + (long)i * structSize);
                     WTS_SESSION_INFO raw = (WTS_SESSION_INFO)Marshal.PtrToStructure(current, typeof(WTS_SESSION_INFO));
-                    if (raw.SessionId == 0) continue; // Session 0 為服務層
+                    if (raw.SessionId == 0) continue;
 
                     string user = QuerySessionString(raw.SessionId, WTSUserName);
-                    string domain = QuerySessionString(raw.SessionId, WTSDomainName);
 
                     WtsSessionInfo info = new WtsSessionInfo();
                     info.SessionId = raw.SessionId;
                     info.UserName = user ?? "";
-                    info.DomainName = domain ?? "";
                     info.State = raw.State;
                     list.Add(info);
                 }
             }
             catch
             {
-                // 忽略短暫枚舉異常
+                // 回傳已收集清單（Fail-Closed：若無 Study Session 將自動暫停計時）
             }
             finally
             {
@@ -184,7 +214,6 @@ namespace StudyLock.Shared
             }
             catch
             {
-                // ignore
             }
             finally
             {
@@ -240,7 +269,7 @@ namespace StudyLock.Shared
                 lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
                 if (!GetLastInputInfo(ref lii))
                 {
-                    return 0;
+                    return FailClosedIdleSeconds; // Fail-Closed：查詢失敗視為閒置暫停
                 }
                 uint tickCount = (uint)Environment.TickCount;
                 uint elapsedMs = unchecked(tickCount - lii.dwTime);
@@ -248,7 +277,7 @@ namespace StudyLock.Shared
             }
             catch
             {
-                return 0;
+                return FailClosedIdleSeconds;
             }
         }
 
@@ -262,7 +291,7 @@ namespace StudyLock.Shared
             }
             catch
             {
-                return true;
+                return false; // Fail-Closed：無法驗證桌面時視為已鎖定
             }
             finally
             {

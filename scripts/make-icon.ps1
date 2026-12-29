@@ -164,12 +164,12 @@ if ($GenerateDefault -or [string]::IsNullOrWhiteSpace($SourceImage)) {
 
     $testIcon = New-Object System.Drawing.Icon($icoOut)
     $testIcon.Dispose()
-    Write-Host "已生成原創開源預設圖示：$icoOut" -ForegroundColor Green
+    Write-Host "Generated open-source default icon: $icoOut" -ForegroundColor Green
     exit 0
 }
 
 if (-not (Test-Path $SourceImage)) {
-    throw "找不到來源圖片：$SourceImage"
+    throw "Source image not found: $SourceImage"
 }
 
 $resolvedSrc = (Resolve-Path $SourceImage).Path
@@ -228,4 +228,4 @@ try {
 
 $testIcon = New-Object System.Drawing.Icon($icoOut)
 $testIcon.Dispose()
-Write-Host "已生成本地自訂圖示（gitignore 保護）：$icoOut" -ForegroundColor Green
+Write-Host "Generated local custom icon (gitignored): $icoOut" -ForegroundColor Green

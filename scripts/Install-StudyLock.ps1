@@ -42,26 +42,25 @@ try {
     }
 } catch {}
 
-if ([string]::IsNullOrWhiteSpace($MainAccount)) {
-    $MainAccount = $detectedMain
-}
-
 $dataDir = "C:\ProgramData\StudyLock"
 $configPath = Join-Path $dataDir "config.json"
-$existingConfig = $null
 if (Test-Path $configPath) {
     try {
         $existingConfig = Get-Content -Path $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not [string]::IsNullOrWhiteSpace($existingConfig.MainAccountName)) {
+        if ([string]::IsNullOrWhiteSpace($MainAccount) -and -not [string]::IsNullOrWhiteSpace($existingConfig.MainAccountName)) {
             $MainAccount = $existingConfig.MainAccountName
         }
-        if (-not [string]::IsNullOrWhiteSpace($existingConfig.StudyAccountName)) {
+        if ($StudyAccount -eq "Study" -and -not [string]::IsNullOrWhiteSpace($existingConfig.StudyAccountName)) {
             $StudyAccount = $existingConfig.StudyAccountName
         }
         if ([string]::IsNullOrWhiteSpace($StudyFolder) -and -not [string]::IsNullOrWhiteSpace($existingConfig.StudyFolderPath)) {
             $StudyFolder = $existingConfig.StudyFolderPath
         }
     } catch {}
+}
+
+if ([string]::IsNullOrWhiteSpace($MainAccount)) {
+    $MainAccount = $detectedMain
 }
 
 if (-not $NonInteractive) {
@@ -75,9 +74,13 @@ if (-not $NonInteractive) {
     $inStudy = Read-Host "2/3 Dedicated Study Account name [$StudyAccount]"
     if (-not [string]::IsNullOrWhiteSpace($inStudy)) { $StudyAccount = $inStudy.Trim() }
 
-    $folderPrompt = if ([string]::IsNullOrWhiteSpace($StudyFolder)) { "optional, Enter to skip" } else { $StudyFolder }
+    $folderPrompt = if ([string]::IsNullOrWhiteSpace($StudyFolder)) { "optional, Enter to skip, '-' to clear" } else { "$StudyFolder (or '-' to clear)" }
     $inFolder = Read-Host "3/3 Shared Study folder shortcut path [$folderPrompt]"
-    if (-not [string]::IsNullOrWhiteSpace($inFolder)) { $StudyFolder = $inFolder.Trim().Trim('"') }
+    if ($inFolder -eq "-") {
+        $StudyFolder = ""
+    } elseif (-not [string]::IsNullOrWhiteSpace($inFolder)) {
+        $StudyFolder = $inFolder.Trim().Trim('"')
+    }
 }
 
 if ([string]::Equals($MainAccount, $StudyAccount, [StringComparison]::OrdinalIgnoreCase)) {
@@ -97,14 +100,20 @@ if (-not $existingStudy) {
     Enable-LocalUser -Name $StudyAccount
 }
 
-$inUsers = (Get-LocalGroupMember -Group "Users" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*\$StudyAccount" })
-if (-not $inUsers) {
-    Add-LocalGroupMember -Group "Users" -Member $StudyAccount
+# Locale-independent group assignment via Well-Known SIDs (S-1-5-32-545 = Users, S-1-5-32-544 = Administrators)
+try {
+    Add-LocalGroupMember -SID "S-1-5-32-545" -Member $StudyAccount -ErrorAction Stop
+} catch {
+    if ($_.FullyQualifiedErrorId -notmatch "MemberAlreadyExists" -and $_.Exception.Message -notmatch "1378") {
+        throw
+    }
 }
-$inAdmins = (Get-LocalGroupMember -Group "Administrators" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*\$StudyAccount" })
-if ($inAdmins) {
-    Remove-LocalGroupMember -Group "Administrators" -Member $StudyAccount
+
+try {
+    Remove-LocalGroupMember -SID "S-1-5-32-544" -Member $StudyAccount -ErrorAction Stop
     Write-Host "Removed '$StudyAccount' from Administrators so it remains a Standard User." -ForegroundColor Yellow
+} catch {
+    # Not a member of Administrators (expected)
 }
 
 Write-Host "`n=== [2/6] Stopping Existing Service & UI Processes ===" -ForegroundColor Cyan
@@ -113,16 +122,22 @@ $existingSvc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($existingSvc) {
     if ($existingSvc.Status -ne "Stopped") {
         Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 2
     }
     sc.exe delete $serviceName | Out-Null
-    Start-Sleep -Seconds 1
+
+    # Poll up to 15 seconds until SCM finishes deleting the service handle (avoids Error 1072)
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
-Write-Host "`n=== [3/6] Deploying Binaries & Applying Tamper-Proof NTFS ACLs ===" -ForegroundColor Cyan
+Write-Host "`n=== [3/6] Deploying Binaries, Applying NTFS ACLs & Syncing Configuration ===" -ForegroundColor Cyan
 if (-not (Test-Path $programDir)) { New-Item -ItemType Directory -Path $programDir | Out-Null }
-Copy-Item -Path $svcSrc -Destination (Join-Path $programDir "StudyLockService.exe") -Force
-Copy-Item -Path $uiSrc -Destination (Join-Path $programDir "StudyLockUI.exe") -Force
+$svcInstalled = Join-Path $programDir "StudyLockService.exe"
+$uiInstalled = Join-Path $programDir "StudyLockUI.exe"
+Copy-Item -Path $svcSrc -Destination $svcInstalled -Force
+Copy-Item -Path $uiSrc -Destination $uiInstalled -Force
 
 $customIco = Join-Path $root "assets\custom.ico"
 $defaultIco = Join-Path $root "assets\StudyLock.ico"
@@ -132,45 +147,19 @@ if (Test-Path $icoSrc) {
     Copy-Item -Path $icoSrc -Destination $icoInstalled -Force
 }
 
-# Lock Program Files\StudyLock: SYSTEM/Admins full control, Users read+execute only
 icacls $programDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Failed to set ACL on $programDir" }
 
-# Lock ProgramData\StudyLock: SYSTEM & Administrators only (Study user has zero write/read access)
 if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir | Out-Null }
 icacls $dataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Failed to set ACL on $dataDir" }
 
-# Initialize config.json on fresh install (preserve existing settings on upgrade)
-if (-not (Test-Path $configPath)) {
-    $initCfg = [ordered]@{
-        MainAccountName          = $MainAccount
-        StudyAccountName         = $StudyAccount
-        UiLanguage               = "auto"
-        IdleTimeoutSeconds       = 240
-        MediaDetectionEnabled    = $true
-        MediaIdleTimeoutSeconds  = 1800
-        ResetHour                = 4
-        EmergencyCooldownSeconds = 900
-        EmergencyConfirmPhrase   = ""
-        BlacklistEnabled         = $true
-        BlacklistOnlyWhenLocked  = $false
-        BlacklistedProcesses     = @("steam", "steamwebhelper", "discord", "epicgameslauncher", "riotclientservices", "battle.net", "leagueclient", "valorant", "robloxplayerbeta")
-        StudyFolderPath          = $StudyFolder
-        LastTargetMinutes        = 120
-        LastClockMode            = "Pomodoro25_5"
-        LastCustomFocusMinutes   = 25
-        LastCustomBreakMinutes   = 5
-    }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($configPath, ($initCfg | ConvertTo-Json -Depth 4), $utf8NoBom)
-    Write-Host "Initialized config.json (Main=$MainAccount, Study=$StudyAccount)" -ForegroundColor Green
-} else {
-    Write-Host "Existing config.json preserved at $configPath" -ForegroundColor Yellow
-}
+# Single source of truth: let StudyLockService.exe initialize/sync config.json & resolve SIDs atomically
+& $svcInstalled --init-config $MainAccount $StudyAccount $StudyFolder
+if ($LASTEXITCODE -ne 0) { throw "Failed to initialize config.json via StudyLockService.exe" }
 
 Write-Host "`n=== [4/6] Registering & Starting Windows Service ($serviceName) ===" -ForegroundColor Cyan
-$binPath = "`"$programDir\StudyLockService.exe`""
+$binPath = "`"$svcInstalled`""
 New-Service -Name $serviceName -BinaryPathName $binPath -DisplayName "StudyLock Focus Enforcement Service" -Description "StudyLock focus timer, Pomodoro, anti-AFK, and Main Account switch-guard service." -StartupType Automatic | Out-Null
 sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
 Start-Service -Name $serviceName
@@ -180,10 +169,9 @@ Write-Host "Service status: $svcState" -ForegroundColor Green
 
 Write-Host "`n=== [5/6] Registering Machine-Wide Tray Startup & Shortcuts ===" -ForegroundColor Cyan
 $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-Set-ItemProperty -Path $runKey -Name "StudyLockTray" -Value "`"$programDir\StudyLockUI.exe`" --tray"
+Set-ItemProperty -Path $runKey -Name "StudyLockTray" -Value "`"$uiInstalled`" --tray"
 
 $wsh = New-Object -ComObject WScript.Shell
-$uiInstalled = Join-Path $programDir "StudyLockUI.exe"
 
 $mainDesktop = "C:\Users\$MainAccount\Desktop"
 if (-not (Test-Path $mainDesktop)) {
@@ -208,12 +196,24 @@ if (Test-Path $startMenu) {
     $scStart.Save()
 }
 
-Write-Host "`n=== [6/6] Launching Tray Agent & Health Check ===" -ForegroundColor Cyan
-Start-Process -FilePath $uiInstalled -ArgumentList "--tray"
+Write-Host "`n=== [6/6] Launching Tray Agent (Standard User Token) & Health Check ===" -ForegroundColor Cyan
+$launchedDeElevated = $false
+try {
+    $tempTask = "StudyLock_LaunchTrayOnce"
+    $action = New-ScheduledTaskAction -Execute $uiInstalled -Argument "--tray"
+    $principalTask = New-ScheduledTaskPrincipal -UserId $MainAccount -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $tempTask -Action $action -Principal $principalTask -Force | Out-Null
+    Start-ScheduledTask -TaskName $tempTask
+    Start-Sleep -Seconds 1
+    Unregister-ScheduledTask -TaskName $tempTask -Confirm:$false -ErrorAction SilentlyContinue
+    $launchedDeElevated = $true
+} catch {
+    Start-Process -FilePath $uiInstalled -ArgumentList "--tray"
+}
 
 $uCheck = Get-LocalUser -Name $StudyAccount | Select-Object Name, Enabled, PasswordRequired
 $sCheck = Get-Service -Name $serviceName | Select-Object Name, Status, StartType
-Write-Host "`nInstallation complete! Verification summary:" -ForegroundColor Green
+Write-Host "`nInstallation complete! (De-elevated tray launch: $launchedDeElevated)" -ForegroundColor Green
 $uCheck | Format-Table -AutoSize
 $sCheck | Format-Table -AutoSize
-Write-Host "Double-click 'StudyLock' on your Desktop to start your first focus session (try a 2-minute test first)!" -ForegroundColor Yellow
+Write-Host "Double-click 'StudyLock' on your Desktop to start your first focus session!" -ForegroundColor Yellow

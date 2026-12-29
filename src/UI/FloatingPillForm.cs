@@ -24,6 +24,17 @@ namespace StudyLock.UI
         private Rectangle _closeRect;
         private Rectangle _skipRect;
 
+        // 快取常用 GDI+ 畫筆與對齊格式，避免每秒 OnPaint 重複建立與銷毀
+        private readonly SolidBrush _bgBrush = new SolidBrush(Theme.BgPrimary);
+        private readonly SolidBrush _cardBrush = new SolidBrush(Theme.BgCard);
+        private readonly SolidBrush _textBrush = new SolidBrush(Theme.TextPrimary);
+        private readonly SolidBrush _mutedBrush = new SolidBrush(Theme.TextMuted);
+        private readonly SolidBrush _tealBrush = new SolidBrush(Theme.BreakTeal);
+        private readonly Pen _borderPen = new Pen(Color.FromArgb(71, 85, 105), 1.5f);
+        private readonly Pen _tealPen = new Pen(Theme.BreakTeal, 1f);
+        private readonly StringFormat _rightAlign = new StringFormat { Alignment = StringAlignment.Far };
+        private readonly StringFormat _centerAlign = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+
         public event EventHandler HideRequested;
         public event EventHandler SkipBreakRequested;
         public event EventHandler DoubleClickAction;
@@ -84,9 +95,9 @@ namespace StudyLock.UI
 
         private void LoadSavedPosition()
         {
-            Rectangle work = Screen.PrimaryScreen.WorkingArea;
-            int defaultX = work.Right - Width - 20;
-            int defaultY = work.Top + 18;
+            Rectangle primaryWork = Screen.PrimaryScreen.WorkingArea;
+            int defaultX = primaryWork.Right - Width - 20;
+            int defaultY = primaryWork.Top + 18;
 
             try
             {
@@ -97,10 +108,16 @@ namespace StudyLock.UI
                     int y;
                     if (parts.Length == 2 && int.TryParse(parts[0], out x) && int.TryParse(parts[1], out y))
                     {
-                        if (x >= work.Left - 50 && x <= work.Right - 40 && y >= work.Top - 20 && y <= work.Bottom - 30)
+                        Rectangle candidate = new Rectangle(x, y, Width, Height);
+                        Screen[] allScreens = Screen.AllScreens;
+                        for (int i = 0; i < allScreens.Length; i++)
                         {
-                            Location = new Point(x, y);
-                            return;
+                            Rectangle intersect = Rectangle.Intersect(allScreens[i].WorkingArea, candidate);
+                            if (intersect.Width >= 60 && intersect.Height >= 24)
+                            {
+                                Location = new Point(x, y);
+                                return;
+                            }
                         }
                     }
                 }
@@ -187,21 +204,16 @@ namespace StudyLock.UI
                 if (state.Status == LockStatuses.Counting)
                 {
                     _accentColor = Theme.Success;
-                    if (state.PomodoroEnabled)
-                    {
-                        _statusSubtext = zh
+                    _statusSubtext = state.PomodoroEnabled
+                        ? (zh
                             ? string.Format("專注計時中 · 已完成 {0} 粒番茄", state.CompletedPomodoros)
-                            : string.Format("Focusing · {0} Pomodoro(s) completed", state.CompletedPomodoros);
-                    }
-                    else
-                    {
-                        _statusSubtext = Strings.T(zh, "專注計時中", "Focusing");
-                    }
+                            : string.Format("Focusing · {0} Pomodoro(s) completed", state.CompletedPomodoros))
+                        : Strings.T(zh, "專注計時中", "Focusing");
                 }
                 else if (state.Status == LockStatuses.CountingMedia)
                 {
                     _accentColor = Theme.MediaCyan;
-                    _statusSubtext = Strings.T(zh, "影片計時中（偵測到教學片／音訊播放）", "Media mode (video / audio detected)");
+                    _statusSubtext = Strings.T(zh, "影片計時中（偵測到本帳戶教學音訊）", "Media mode (Study audio active)");
                 }
                 else if (state.Status == LockStatuses.PausedIdle)
                 {
@@ -237,81 +249,50 @@ namespace StudyLock.UI
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            using (SolidBrush bg = new SolidBrush(Theme.BgPrimary))
-            using (Pen border = new Pen(Color.FromArgb(71, 85, 105), 1.5f))
             using (GraphicsPath path = BuildRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 14))
             {
-                g.FillPath(bg, path);
-                g.DrawPath(border, path);
+                g.FillPath(_bgBrush, path);
+                g.DrawPath(_borderPen, path);
             }
 
-            using (SolidBrush dot = new SolidBrush(_accentColor))
+            using (SolidBrush accentBrush = new SolidBrush(_accentColor))
             {
-                g.FillEllipse(dot, 13, 14, 11, 11);
-            }
+                g.FillEllipse(accentBrush, 13, 14, 11, 11);
 
-            using (Font primaryFont = new Font("Consolas", 13f, FontStyle.Bold))
-            using (SolidBrush textBrush = new SolidBrush(Theme.TextPrimary))
-            {
-                g.DrawString(_primaryText, primaryFont, textBrush, 30, 8);
-            }
+                g.DrawString(_primaryText, Theme.FontPillPrimary, _textBrush, 30, 8);
 
-            _closeRect = new Rectangle(Width - 26, 6, 20, 20);
-            if (!string.IsNullOrEmpty(_secondaryText))
-            {
-                using (Font secFont = new Font("Microsoft JhengHei UI", 8.2f, FontStyle.Regular))
-                using (SolidBrush muted = new SolidBrush(Theme.TextMuted))
-                using (StringFormat rightAlign = new StringFormat { Alignment = StringAlignment.Far })
+                _closeRect = new Rectangle(Width - 26, 6, 20, 20);
+                if (!string.IsNullOrEmpty(_secondaryText))
                 {
-                    g.DrawString(_secondaryText, secFont, muted, new RectangleF(140, 12, Width - 170, 18), rightAlign);
+                    g.DrawString(_secondaryText, Theme.FontPillSecondary, _mutedBrush, new RectangleF(140, 12, Width - 170, 18), _rightAlign);
                 }
-            }
 
-            using (Font xFont = new Font("Segoe UI", 9.5f, FontStyle.Bold))
-            using (SolidBrush xBrush = new SolidBrush(Theme.TextMuted))
-            using (StringFormat center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            {
-                g.DrawString("×", xFont, xBrush, _closeRect, center);
-            }
+                g.DrawString("×", Theme.FontPillClose, _mutedBrush, _closeRect, _centerAlign);
 
-            int subMaxWidth = _showSkipBreak ? Width - 74 : Width - 26;
-            using (Font subFont = new Font("Microsoft JhengHei UI", 8f, FontStyle.Regular))
-            using (SolidBrush subBrush = new SolidBrush(Theme.TextMuted))
-            {
-                g.DrawString(_statusSubtext, subFont, subBrush, new RectangleF(13, 34, subMaxWidth, 18));
-            }
+                int subMaxWidth = _showSkipBreak ? Width - 74 : Width - 26;
+                g.DrawString(_statusSubtext, Theme.FontPillSub, _mutedBrush, new RectangleF(13, 34, subMaxWidth, 18));
 
-            if (_showSkipBreak)
-            {
-                _skipRect = new Rectangle(Width - 58, 32, 46, 19);
-                using (SolidBrush skipBg = new SolidBrush(Theme.BgCard))
-                using (Pen skipPen = new Pen(Theme.BreakTeal, 1f))
-                using (Font skipFont = new Font("Microsoft JhengHei UI", 7.8f, FontStyle.Bold))
-                using (SolidBrush skipFg = new SolidBrush(Theme.BreakTeal))
-                using (StringFormat center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                if (_showSkipBreak)
                 {
-                    g.FillRectangle(skipBg, _skipRect);
-                    g.DrawRectangle(skipPen, _skipRect);
-                    g.DrawString(_skipButtonText, skipFont, skipFg, _skipRect, center);
+                    _skipRect = new Rectangle(Width - 58, 32, 46, 19);
+                    g.FillRectangle(_cardBrush, _skipRect);
+                    g.DrawRectangle(_tealPen, _skipRect);
+                    g.DrawString(_skipButtonText, Theme.FontPillSkip, _tealBrush, _skipRect, _centerAlign);
                 }
-            }
-            else
-            {
-                _skipRect = Rectangle.Empty;
-            }
+                else
+                {
+                    _skipRect = Rectangle.Empty;
+                }
 
-            int barX = 12;
-            int barY = Height - 7;
-            int barW = Width - 24;
-            int barH = 3;
-            using (SolidBrush track = new SolidBrush(Theme.BgCard))
-            using (SolidBrush fill = new SolidBrush(_accentColor))
-            {
-                g.FillRectangle(track, barX, barY, barW, barH);
+                int barX = 12;
+                int barY = Height - 7;
+                int barW = Width - 24;
+                int barH = 3;
+                g.FillRectangle(_cardBrush, barX, barY, barW, barH);
                 int fillW = (int)Math.Round(barW * _progressRatio);
                 if (fillW > 0)
                 {
-                    g.FillRectangle(fill, barX, barY, fillW, barH);
+                    g.FillRectangle(accentBrush, barX, barY, fillW, barH);
                 }
             }
         }
@@ -359,6 +340,23 @@ namespace StudyLock.UI
                 _dragging = false;
                 SavePosition();
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _bgBrush.Dispose();
+                _cardBrush.Dispose();
+                _textBrush.Dispose();
+                _mutedBrush.Dispose();
+                _tealBrush.Dispose();
+                _borderPen.Dispose();
+                _tealPen.Dispose();
+                _rightAlign.Dispose();
+                _centerAlign.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         private static GraphicsPath BuildRoundedRect(Rectangle bounds, int radius)

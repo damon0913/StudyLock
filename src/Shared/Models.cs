@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Security.Principal;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -14,6 +15,7 @@ namespace StudyLock.Shared
         public const string ProgramDir = @"C:\Program Files\StudyLock";
         public const string DataDir = @"C:\ProgramData\StudyLock";
 
+        public static string InstalledUiExePath { get { return Path.Combine(ProgramDir, "StudyLockUI.exe"); } }
         public static string ConfigPath { get { return Path.Combine(DataDir, "config.json"); } }
         public static string StatePath { get { return Path.Combine(DataDir, "state.json"); } }
         public static string HistoryPath { get { return Path.Combine(DataDir, "history.json"); } }
@@ -45,7 +47,9 @@ namespace StudyLock.Shared
     public class AppConfig
     {
         public string MainAccountName { get; set; }
+        public string MainAccountSid { get; set; }
         public string StudyAccountName { get; set; }
+        public string StudyAccountSid { get; set; }
         public string UiLanguage { get; set; }
         public int IdleTimeoutSeconds { get; set; }
         public bool MediaDetectionEnabled { get; set; }
@@ -65,16 +69,18 @@ namespace StudyLock.Shared
         public AppConfig()
         {
             MainAccountName = "";
+            MainAccountSid = "";
             StudyAccountName = "Study";
+            StudyAccountSid = "";
             UiLanguage = UiLanguages.Auto;
-            IdleTimeoutSeconds = 240;          // 預設 4 分鐘嚴格防掛機
-            MediaDetectionEnabled = true;      // 預設啟用 YouTube / 教學影片偵測
-            MediaIdleTimeoutSeconds = 1800;    // 預設連續播片 30 分鐘後溫和覆核
-            ResetHour = 4;                     // 預設翌日凌晨 04:00 自動解鎖
-            EmergencyCooldownSeconds = 900;    // 預設 15 分鐘高阻力緊急解鎖冷卻
-            EmergencyConfirmPhrase = "";       // 留空代表自動依 UI 語言採用預設長確認句
+            IdleTimeoutSeconds = 240;
+            MediaDetectionEnabled = true;
+            MediaIdleTimeoutSeconds = 1800;
+            ResetHour = 4;
+            EmergencyCooldownSeconds = 900;
+            EmergencyConfirmPhrase = "";
             BlacklistEnabled = true;
-            BlacklistOnlyWhenLocked = false;   // 預設喺 Study 帳戶內一律封鎖黑名單程式
+            BlacklistOnlyWhenLocked = false;
             BlacklistedProcesses = new List<string>
             {
                 "steam",
@@ -96,10 +102,10 @@ namespace StudyLock.Shared
 
         public void Normalize()
         {
-            if (MainAccountName == null) MainAccountName = "";
-            MainAccountName = MainAccountName.Trim();
-            if (string.IsNullOrWhiteSpace(StudyAccountName)) StudyAccountName = "Study";
-            StudyAccountName = StudyAccountName.Trim();
+            MainAccountName = (MainAccountName ?? "").Trim();
+            MainAccountSid = (MainAccountSid ?? "").Trim();
+            StudyAccountName = string.IsNullOrWhiteSpace(StudyAccountName) ? "Study" : StudyAccountName.Trim();
+            StudyAccountSid = (StudyAccountSid ?? "").Trim();
 
             if (!string.Equals(UiLanguage, UiLanguages.ZhTw, StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(UiLanguage, UiLanguages.En, StringComparison.OrdinalIgnoreCase))
@@ -114,14 +120,73 @@ namespace StudyLock.Shared
             if (ResetHour < 0 || ResetHour > 23) ResetHour = 4;
             if (EmergencyCooldownSeconds < 60) EmergencyCooldownSeconds = 60;
             if (EmergencyCooldownSeconds > 3600) EmergencyCooldownSeconds = 3600;
-            if (EmergencyConfirmPhrase == null) EmergencyConfirmPhrase = "";
+            EmergencyConfirmPhrase = (EmergencyConfirmPhrase ?? "").Trim();
             if (BlacklistedProcesses == null) BlacklistedProcesses = new List<string>();
-            if (StudyFolderPath == null) StudyFolderPath = "";
-            StudyFolderPath = StudyFolderPath.Trim();
+            StudyFolderPath = (StudyFolderPath ?? "").Trim();
             if (LastTargetMinutes < 1) LastTargetMinutes = 120;
+            if (LastTargetMinutes > 16 * 60) LastTargetMinutes = 16 * 60;
             if (string.IsNullOrWhiteSpace(LastClockMode)) LastClockMode = ClockModes.Pomodoro25_5;
             if (LastCustomFocusMinutes < 1) LastCustomFocusMinutes = 25;
+            if (LastCustomFocusMinutes > 180) LastCustomFocusMinutes = 180;
             if (LastCustomBreakMinutes < 1) LastCustomBreakMinutes = 5;
+            if (LastCustomBreakMinutes > 60) LastCustomBreakMinutes = 60;
+        }
+
+        public AppConfig CloneForStudyClient()
+        {
+            AppConfig copy = new AppConfig();
+            copy.MainAccountName = MainAccountName;
+            copy.MainAccountSid = "";
+            copy.StudyAccountName = StudyAccountName;
+            copy.StudyAccountSid = StudyAccountSid;
+            copy.UiLanguage = UiLanguage;
+            copy.IdleTimeoutSeconds = IdleTimeoutSeconds;
+            copy.MediaDetectionEnabled = MediaDetectionEnabled;
+            copy.MediaIdleTimeoutSeconds = MediaIdleTimeoutSeconds;
+            copy.ResetHour = ResetHour;
+            copy.EmergencyCooldownSeconds = EmergencyCooldownSeconds;
+            copy.EmergencyConfirmPhrase = EmergencyConfirmPhrase;
+            copy.BlacklistEnabled = BlacklistEnabled;
+            copy.BlacklistOnlyWhenLocked = BlacklistOnlyWhenLocked;
+            copy.BlacklistedProcesses = new List<string>(); // 隱藏詳細黑名單程序清單
+            copy.StudyFolderPath = StudyFolderPath;
+            copy.LastTargetMinutes = LastTargetMinutes;
+            copy.LastClockMode = LastClockMode;
+            copy.LastCustomFocusMinutes = LastCustomFocusMinutes;
+            copy.LastCustomBreakMinutes = LastCustomBreakMinutes;
+            return copy;
+        }
+    }
+
+    public static class AccountSidHelper
+    {
+        public static bool TryResolveNameToSid(string accountName, out string sidValue)
+        {
+            sidValue = "";
+            if (string.IsNullOrWhiteSpace(accountName)) return false;
+
+            string trimmed = accountName.Trim();
+            try
+            {
+                NTAccount nt = new NTAccount(trimmed);
+                SecurityIdentifier sid = (SecurityIdentifier)nt.Translate(typeof(SecurityIdentifier));
+                sidValue = sid.Value;
+                return true;
+            }
+            catch
+            {
+                try
+                {
+                    NTAccount localNt = new NTAccount(Environment.MachineName, trimmed);
+                    SecurityIdentifier sid = (SecurityIdentifier)localNt.Translate(typeof(SecurityIdentifier));
+                    sidValue = sid.Value;
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
         }
     }
 
@@ -135,7 +200,6 @@ namespace StudyLock.Shared
         public double AccumulatedSeconds { get; set; }
         public string Status { get; set; }
 
-        // 番茄鐘狀態
         public string ClockMode { get; set; }
         public bool PomodoroEnabled { get; set; }
         public int FocusMinutes { get; set; }
@@ -146,12 +210,10 @@ namespace StudyLock.Shared
         public int PhaseEventSeq { get; set; }
         public string LastPhaseEvent { get; set; }
 
-        // 緊急解鎖冷卻狀態
         public bool EmergencyActive { get; set; }
         public double EmergencyElapsedSeconds { get; set; }
         public int EmergencyRequiredSeconds { get; set; }
 
-        // 通知事件序號
         public int BlockedEventSeq { get; set; }
         public string LastBlockedApp { get; set; }
         public string LastBlockedAtIso { get; set; }
@@ -229,11 +291,12 @@ namespace StudyLock.Shared
     public static class JsonStorage
     {
         private static readonly object FileLock = new object();
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
         private static JavaScriptSerializer CreateSerializer()
         {
             JavaScriptSerializer serializer = new JavaScriptSerializer();
-            serializer.MaxJsonLength = 10 * 1024 * 1024;
+            serializer.MaxJsonLength = 4 * 1024 * 1024;
             return serializer;
         }
 
@@ -249,45 +312,152 @@ namespace StudyLock.Shared
             return value != null ? value : new T();
         }
 
-        public static T LoadOrDefault<T>(string path) where T : new()
+        private static bool TryReadAndParse<T>(string path, out T result, out string error) where T : new()
         {
+            result = default(T);
+            error = "";
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    error = "File does not exist";
+                    return false;
+                }
+                string content = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(content))
+                {
+                    error = "File is empty (0 bytes or whitespace)";
+                    return false;
+                }
+                T parsed = CreateSerializer().Deserialize<T>(content);
+                if (parsed == null)
+                {
+                    error = "Deserialized null value";
+                    return false;
+                }
+                result = parsed;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        public static T LoadOrDefault<T>(string path, Action<string> onWarning = null) where T : new()
+        {
+            lock (FileLock)
+            {
+                string bakPath = path + ".bak";
+                T parsed;
+                string err;
+
+                if (File.Exists(path))
+                {
+                    if (TryReadAndParse(path, out parsed, out err))
+                    {
+                        return parsed;
+                    }
+
+                    if (onWarning != null)
+                    {
+                        onWarning(string.Format("Primary file '{0}' corrupted ({1}); attempting .bak recovery.", path, err));
+                    }
+
+                    try
+                    {
+                        string corruptPath = path + ".corrupt";
+                        if (File.Exists(corruptPath)) File.Delete(corruptPath);
+                        File.Move(path, corruptPath);
+                    }
+                    catch { }
+                }
+
+                if (File.Exists(bakPath))
+                {
+                    if (TryReadAndParse(bakPath, out parsed, out err))
+                    {
+                        try { File.Copy(bakPath, path, true); } catch { }
+                        if (onWarning != null)
+                        {
+                            onWarning(string.Format("Successfully recovered '{0}' from backup '{1}'.", path, bakPath));
+                        }
+                        return parsed;
+                    }
+
+                    if (onWarning != null)
+                    {
+                        onWarning(string.Format("Backup file '{0}' also unreadable ({1}); falling back to default.", bakPath, err));
+                    }
+                }
+
+                return new T();
+            }
+        }
+
+        public static bool TrySaveJsonStringAtomic(string path, string json, out string error)
+        {
+            error = "";
             lock (FileLock)
             {
                 try
                 {
-                    if (!File.Exists(path)) return new T();
-                    string content = File.ReadAllText(path, Encoding.UTF8);
-                    return Deserialize<T>(content);
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+
+                    string tmpPath = path + ".tmp";
+                    string bakPath = path + ".bak";
+                    byte[] bytes = Utf8NoBom.GetBytes(json ?? "");
+
+                    using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                        fs.Flush(true);
+                    }
+
+                    if (File.Exists(path))
+                    {
+                        File.Replace(tmpPath, path, bakPath, true);
+                    }
+                    else
+                    {
+                        File.Move(tmpPath, path);
+                    }
+                    return true;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    return new T();
+                    error = ex.GetType().Name + ": " + ex.Message;
+                    return false;
                 }
             }
         }
 
+        public static bool TrySaveAtomic<T>(string path, T data, out string error)
+        {
+            string json;
+            try
+            {
+                json = Serialize(data);
+            }
+            catch (Exception ex)
+            {
+                error = "Serialize failed: " + ex.Message;
+                return false;
+            }
+            return TrySaveJsonStringAtomic(path, json, out error);
+        }
+
         public static void SaveAtomic<T>(string path, T data)
         {
-            lock (FileLock)
+            string error;
+            if (!TrySaveAtomic(path, data, out error))
             {
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
-                string json = Serialize(data);
-                string tmpPath = path + ".tmp";
-                File.WriteAllText(tmpPath, json, Encoding.UTF8);
-                File.Copy(tmpPath, path, true);
-                try
-                {
-                    File.Delete(tmpPath);
-                }
-                catch
-                {
-                    // 忽略暫存檔清理失敗
-                }
+                throw new IOException("Atomic save failed for '" + path + "': " + error);
             }
         }
     }

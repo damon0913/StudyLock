@@ -37,11 +37,11 @@ Browser extensions and normal app blockers are trivial to uninstall or disable w
 - **Zero Lost Work (`WTSDisconnectSession`)**: Switching away from your Main Account—or getting bounced back if you peek before finishing—uses Fast User Switching disconnect rather than forced sign-out, keeping all open apps intact.
 - **Strict Anti-AFK + Smart YouTube / Lecture Video Detection**:
   - Pauses automatically on keyboard/mouse inactivity (default **4 minutes**, configurable), screen lock (`Win+L`), sleep/hibernation, or closing the tray agent.
-  - Uses Windows Core Audio (`IAudioMeterInformation`) + fullscreen browser/player detection so watching educational videos on YouTube/Coursera/VLC keeps counting cleanly (`Media Mode`), with a configurable presence check (default **30 minutes**) to prevent leaving playlists on overnight.
+  - Uses Windows Core Audio per-session enumeration (`IAudioSessionManager2` + `IAudioMeterInformation`) scoped strictly to processes inside the `Study` user session—watching educational videos on YouTube/Coursera/VLC keeps counting (`Media Mode`), pausing the video (even in fullscreen) restores 4-minute Anti-AFK after a 5s speech-pause debounce, background music in your Main Account never bleeds over, and a configurable presence check (default **30 minutes**) prevents leaving playlists running overnight.
 - **Pomodoro Breaks Done Right**: Break intervals require zero mouse movement so you can stretch and hydrate, do not eat into your focus target, can be skipped anytime, and keep your Main Account locked until the total goal is finished.
 - **Study-Session App Blocklist**: Auto-closes distracting apps (Steam, Discord, games, custom `.exe`s) **strictly inside the Study session**—never touches apps left open in your Main Account.
 - **Tamper-Resistant & Safe By Design**:
-  - Kernel-authenticated Named Pipe IPC (`ImpersonateNamedPipeClient`) + NTFS ACL-locked `C:\ProgramData\StudyLock`.
+  - Kernel-authenticated Named Pipe IPC (`ImpersonateNamedPipeClient` + Windows SID matching + `Deny NetworkSid` + `StudyLockUI.exe` image verification + 64 KB bounded framing) and atomic `File.Replace` persistence with `.bak` auto-recovery inside NTFS ACL-locked `C:\ProgramData\StudyLock`.
   - Daily safety auto-reset at **04:00 AM** (configurable) so you can never be locked out permanently.
   - **High-Friction Emergency Unlock**: Requires manually typing a long confirmation sentence (copy/paste disabled) + waiting through a **15-minute** server-side cooldown (closing the window resets it).
 - **Bilingual UI (English / 繁體中文)**: Auto-detects Windows display language and supports live switching inside Settings.

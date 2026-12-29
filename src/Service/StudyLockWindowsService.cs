@@ -2,12 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Pipes;
-using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.ServiceProcess;
-using System.Text;
 using System.Threading;
 using StudyLock.Shared;
 
@@ -15,26 +10,19 @@ namespace StudyLock.Service
 {
     public class StudyLockWindowsService : ServiceBase
     {
-        private readonly object _sync = new object();
-        private LockEngine _engine;
+        private ServiceLogger _logger;
+        private ServiceControllerCore _core;
+        private PipeServerHost _pipeHost;
         private Timer _tickTimer;
-        private Thread _pipeThread;
+
+        private readonly ManualResetEventSlim _tickIdleEvent = new ManualResetEventSlim(true);
+        private int _tickRunningFlag;
+        private int _kickInProgressFlag;
         private volatile bool _stopping;
 
-        private readonly HashSet<int> _lockedSessions = new HashSet<int>();
-        private DateTime _lastHeartbeatUtc = DateTime.MinValue;
-        private int _lastIdleSeconds;
-        private bool _lastDesktopUnlocked = true;
-        private bool _lastMediaPlaying;
-        private bool _lastEmergencyDialogOpen;
-
-        private DateTime _lastSaveUtc = DateTime.MinValue;
+        private long _lastStopwatchTicks;
+        private bool _hasStopwatchAnchor;
         private DateTime _lastBlacklistScanUtc = DateTime.MinValue;
-        private DateTime _suppressMainKickUntilUtc = DateTime.MinValue;
-        private int _kickInProgressFlag;
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientProcessId);
 
         public StudyLockWindowsService()
         {
@@ -60,28 +48,58 @@ namespace StudyLock.Service
             _stopping = false;
             Directory.CreateDirectory(StudyPaths.DataDir);
 
-            AppConfig config = JsonStorage.LoadOrDefault<AppConfig>(StudyPaths.ConfigPath);
+            _logger = new ServiceLogger(StudyPaths.LogPath);
+            Action<string> warnHandler = delegate(string msg) { _logger.Warn(msg); };
+
+            AppConfig config = JsonStorage.LoadOrDefault<AppConfig>(StudyPaths.ConfigPath, warnHandler);
             config.Normalize();
+            PopulateMissingSids(config);
+
             if (!File.Exists(StudyPaths.ConfigPath))
             {
-                JsonStorage.SaveAtomic(StudyPaths.ConfigPath, config);
+                string initErr;
+                if (!JsonStorage.TrySaveAtomic(StudyPaths.ConfigPath, config, out initErr))
+                {
+                    _logger.Error("Failed saving initial config.json: " + initErr);
+                }
             }
 
-            LockState state = JsonStorage.LoadOrDefault<LockState>(StudyPaths.StatePath);
-            List<StudyHistoryEntry> history = JsonStorage.LoadOrDefault<List<StudyHistoryEntry>>(StudyPaths.HistoryPath);
+            LockState state = JsonStorage.LoadOrDefault<LockState>(StudyPaths.StatePath, warnHandler);
+            List<StudyHistoryEntry> history = JsonStorage.LoadOrDefault<List<StudyHistoryEntry>>(StudyPaths.HistoryPath, warnHandler);
 
-            lock (_sync)
-            {
-                _engine = new LockEngine(config, state, history);
-            }
+            LockEngine engine = new LockEngine(config, state, history);
+            IServicePersistence persistence = new DiskServicePersistence(StudyPaths.ConfigPath, StudyPaths.StatePath, StudyPaths.HistoryPath);
+            _core = new ServiceControllerCore(engine, persistence, _logger);
 
-            WriteLog("StudyLockService started. Main=" + config.MainAccountName + ", Study=" + config.StudyAccountName + ", IsLocked=" + state.IsLocked);
+            _logger.Info(string.Format("StudyLockService v1.1 started. Main={0} ({1}), Study={2} ({3}), IsLocked={4}",
+                config.MainAccountName, config.MainAccountSid, config.StudyAccountName, config.StudyAccountSid, state.IsLocked));
 
-            _pipeThread = new Thread(PipeServerLoop);
-            _pipeThread.IsBackground = true;
-            _pipeThread.Start();
+            _lastStopwatchTicks = Stopwatch.GetTimestamp();
+            _hasStopwatchAnchor = true;
+
+            _pipeHost = new PipeServerHost(_core, _logger);
+            _pipeHost.Start();
 
             _tickTimer = new Timer(OnTickCallback, null, 1000, 1000);
+        }
+
+        private static void PopulateMissingSids(AppConfig config)
+        {
+            string sid;
+            if (string.IsNullOrWhiteSpace(config.MainAccountSid) && !string.IsNullOrWhiteSpace(config.MainAccountName))
+            {
+                if (AccountSidHelper.TryResolveNameToSid(config.MainAccountName, out sid))
+                {
+                    config.MainAccountSid = sid;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(config.StudyAccountSid) && !string.IsNullOrWhiteSpace(config.StudyAccountName))
+            {
+                if (AccountSidHelper.TryResolveNameToSid(config.StudyAccountName, out sid))
+                {
+                    config.StudyAccountSid = sid;
+                }
+            }
         }
 
         protected override void OnStop()
@@ -98,79 +116,65 @@ namespace StudyLock.Service
         private void ShutdownInternal(string reason)
         {
             _stopping = true;
+
             if (_tickTimer != null)
             {
                 try { _tickTimer.Dispose(); } catch { }
                 _tickTimer = null;
             }
 
-            // 喚醒阻塞中嘅 WaitForConnection
-            try
-            {
-                using (NamedPipeClientStream wake = new NamedPipeClientStream(".", StudyPaths.PipeName, PipeDirection.InOut))
-                {
-                    wake.Connect(200);
-                }
-            }
-            catch { }
+            // 等待正在執行中嘅 OnTickCallback 結束，避免與關機存檔競態
+            _tickIdleEvent.Wait(3000);
 
-            lock (_sync)
+            if (_pipeHost != null)
             {
-                if (_engine != null)
-                {
-                    PersistAllLocked();
-                }
+                try { _pipeHost.Dispose(); } catch { }
+                _pipeHost = null;
             }
 
-            WriteLog("StudyLockService stopped (" + reason + ").");
+            if (_core != null)
+            {
+                _core.FlushAll();
+            }
+
+            if (_logger != null)
+            {
+                _logger.Info("StudyLockService stopped (" + reason + ").");
+            }
         }
 
         protected override bool OnPowerEvent(PowerBroadcastStatus powerStatus)
         {
             if (powerStatus == PowerBroadcastStatus.Suspend)
             {
-                lock (_sync)
-                {
-                    _lastHeartbeatUtc = DateTime.MinValue;
-                    if (_engine != null)
-                    {
-                        _engine.ResetTickAnchor();
-                        PersistAllLocked();
-                    }
-                }
-                WriteLog("System suspending; flushed state and paused tick anchor.");
+                _hasStopwatchAnchor = false;
+                if (_core != null) _core.OnPowerSuspend();
+                if (_logger != null) _logger.Info("System suspending; flushed state and reset monotonic anchor.");
             }
             else if (powerStatus == PowerBroadcastStatus.ResumeAutomatic || powerStatus == PowerBroadcastStatus.ResumeSuspend)
             {
-                lock (_sync)
-                {
-                    _lastHeartbeatUtc = DateTime.MinValue;
-                    if (_engine != null)
-                    {
-                        _engine.ResetTickAnchor();
-                    }
-                }
-                WriteLog("System resumed; awaiting fresh heartbeat.");
+                _lastStopwatchTicks = Stopwatch.GetTimestamp();
+                _hasStopwatchAnchor = true;
+                if (_core != null) _core.OnPowerResume();
+                if (_logger != null) _logger.Info("System resumed; awaiting fresh heartbeat.");
             }
             return base.OnPowerEvent(powerStatus);
         }
 
         protected override void OnSessionChange(SessionChangeDescription changeDescription)
         {
-            lock (_sync)
+            if (_core != null)
             {
                 int sid = changeDescription.SessionId;
                 switch (changeDescription.Reason)
                 {
                     case SessionChangeReason.SessionLock:
-                        _lockedSessions.Add(sid);
+                        _core.OnSessionLocked(sid);
                         break;
                     case SessionChangeReason.SessionUnlock:
-                        _lockedSessions.Remove(sid);
-                        break;
                     case SessionChangeReason.SessionLogoff:
                     case SessionChangeReason.ConsoleDisconnect:
-                        _lockedSessions.Remove(sid);
+                        _core.OnSessionUnlockedOrClosed(sid);
                         break;
                 }
             }
@@ -179,104 +183,71 @@ namespace StudyLock.Service
 
         private void OnTickCallback(object stateObj)
         {
-            if (_stopping) return;
+            if (_stopping || _core == null) return;
 
-            List<WtsSessionInfo> sessions = Win32Interop.EnumerateSessions();
-            DateTime nowLocal = DateTime.Now;
-            DateTime nowUtc = DateTime.UtcNow;
-
-            bool shouldKickMain = false;
-            int mainSessionToKick = -1;
-            int remainingSecondsForWarning = 0;
-            bool shouldScanBlacklist = false;
-            List<int> studySessionIds = new List<int>();
-
-            lock (_sync)
+            // 防重入：若上一次掃描耗時超過 1 秒，跳過重疊回呼
+            if (Interlocked.CompareExchange(ref _tickRunningFlag, 1, 0) != 0)
             {
-                if (_engine == null) return;
+                return;
+            }
 
-                string mainName = _engine.Config.MainAccountName;
-                string studyName = _engine.Config.StudyAccountName;
+            _tickIdleEvent.Reset();
+            try
+            {
+                if (_stopping) return;
 
-                bool studyActive = false;
-                bool studyUnlocked = false;
-
-                for (int i = 0; i < sessions.Count; i++)
+                long nowTicks = Stopwatch.GetTimestamp();
+                double monotonicDelta = 0.0;
+                if (_hasStopwatchAnchor)
                 {
-                    WtsSessionInfo s = sessions[i];
-                    if (string.Equals(s.UserName, studyName, StringComparison.OrdinalIgnoreCase))
+                    double elapsed = (double)(nowTicks - _lastStopwatchTicks) / Stopwatch.Frequency;
+                    if (elapsed > 0.0 && elapsed <= 3.0)
                     {
-                        studySessionIds.Add(s.SessionId);
-                        if (s.IsActive)
-                        {
-                            studyActive = true;
-                            bool serviceSaysUnlocked = !_lockedSessions.Contains(s.SessionId);
-                            studyUnlocked = serviceSaysUnlocked && _lastDesktopUnlocked;
-                        }
-                    }
-                    else if (!string.IsNullOrWhiteSpace(mainName) && string.Equals(s.UserName, mainName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (s.IsActive && !_lockedSessions.Contains(s.SessionId))
-                        {
-                            mainSessionToKick = s.SessionId;
-                        }
+                        monotonicDelta = elapsed;
                     }
                 }
+                _lastStopwatchTicks = nowTicks;
+                _hasStopwatchAnchor = true;
 
-                bool heartbeatFresh = _lastHeartbeatUtc != DateTime.MinValue && (nowUtc - _lastHeartbeatUtc).TotalSeconds <= 4.0;
+                List<WtsSessionInfo> sessions = Win32Interop.EnumerateSessions();
+                DateTime nowLocal = DateTime.Now;
+                DateTime nowUtc = DateTime.UtcNow;
 
-                TickResult tick = _engine.Tick(
+                bool shouldKickMain;
+                int mainSessionToKick;
+                int remainingSeconds;
+                List<int> studySessionIds;
+
+                _core.ProcessSupervisorTick(
                     nowLocal,
                     nowUtc,
-                    studyActive,
-                    studyUnlocked,
-                    heartbeatFresh,
-                    _lastIdleSeconds,
-                    _lastMediaPlaying,
-                    _lastEmergencyDialogOpen
+                    monotonicDelta,
+                    sessions,
+                    out shouldKickMain,
+                    out mainSessionToKick,
+                    out remainingSeconds,
+                    out studySessionIds
                 );
 
-                if (tick.JustCompleted)
+                if (shouldKickMain && mainSessionToKick > 0)
                 {
-                    WriteLog("Study goal completed! Main account unlocked.");
-                    PersistAllLocked();
-                    _lastSaveUtc = nowUtc;
-                }
-                else if (tick.JustExpired)
-                {
-                    WriteLog("Lock expired at daily reset time. Main account unlocked.");
-                    PersistAllLocked();
-                    _lastSaveUtc = nowUtc;
-                }
-                else if (tick.PhaseChanged || (tick.StateChanged && (nowUtc - _lastSaveUtc).TotalSeconds >= 5.0))
-                {
-                    PersistStateLocked();
-                    _lastSaveUtc = nowUtc;
+                    TriggerMainAccountKick(mainSessionToKick, remainingSeconds);
                 }
 
-                // 若仍處於鎖定狀態且 Main Account 處於活躍狀態 -> 強制彈提示並切換出去
-                if (_engine.State.IsLocked && mainSessionToKick > 0 && nowUtc >= _suppressMainKickUntilUtc)
-                {
-                    shouldKickMain = true;
-                    remainingSecondsForWarning = Math.Max(0, _engine.State.TargetSeconds - (int)Math.Floor(_engine.State.AccumulatedSeconds));
-                }
-
-                // 每 2 秒掃描一次 Study Session 嘅娛樂 App 黑名單
                 if (studySessionIds.Count > 0 && (nowUtc - _lastBlacklistScanUtc).TotalSeconds >= 2.0)
                 {
                     _lastBlacklistScanUtc = nowUtc;
-                    shouldScanBlacklist = true;
+                    ScanAndKillBlacklistedProcesses(studySessionIds);
                 }
             }
-
-            if (shouldKickMain)
+            catch (Exception ex)
             {
-                TriggerMainAccountKick(mainSessionToKick, remainingSecondsForWarning);
+                if (_logger != null) _logger.Error("Unhandled error in OnTickCallback: " + ex.Message);
             }
-
-            if (shouldScanBlacklist)
+            finally
             {
-                ScanAndKillBlacklistedProcesses(studySessionIds);
+                _tickIdleEvent.Set();
+                Interlocked.Exchange(ref _tickRunningFlag, 0);
             }
         }
 
@@ -287,16 +258,8 @@ namespace StudyLock.Service
                 return;
             }
 
-            bool zh = true;
-            string studyAccName = "Study";
-            lock (_sync)
-            {
-                if (_engine != null)
-                {
-                    zh = Strings.ResolveIsChinese(_engine.Config.UiLanguage);
-                    studyAccName = _engine.Config.StudyAccountName;
-                }
-            }
+            bool zh = Strings.ResolveIsChinese(_core.CurrentUiLanguage);
+            string studyAccName = _core.StudyAccountName;
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -324,15 +287,23 @@ namespace StudyLock.Service
                         );
                     }
 
-                    WriteLog("Detected active Main Account session " + sessionId + " while locked. Showing warning and disconnecting.");
+                    if (_logger != null) _logger.Info("Active Main Account session " + sessionId + " detected while locked; displaying 4s notice.");
                     Win32Interop.SendSessionMessage(sessionId, title, msg, 4, true);
-                    Win32Interop.DisconnectSession(sessionId);
-                    Thread.Sleep(1200);
+
+                    // 4 秒對話框結束後必須重新檢查是否仍在鎖定狀態，避免剛好解鎖卻誤踢！
+                    if (!_stopping && _core != null && _core.IsCurrentlyLocked)
+                    {
+                        Win32Interop.DisconnectSession(sessionId);
+                        Thread.Sleep(1000);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    WriteLog("Error disconnecting Main Account: " + ex.Message);
-                    try { Win32Interop.DisconnectSession(sessionId); } catch { }
+                    if (_logger != null) _logger.Error("Error disconnecting Main Account: " + ex.Message);
+                    if (!_stopping && _core != null && _core.IsCurrentlyLocked)
+                    {
+                        try { Win32Interop.DisconnectSession(sessionId); } catch { }
+                    }
                 }
                 finally
                 {
@@ -352,7 +323,6 @@ namespace StudyLock.Service
                     Process proc = procs[i];
                     try
                     {
-                        // 嚴格只檢查 Study 帳戶嘅 Session，絕不影響 Main Account 背景程式！
                         if (!studySessionIds.Contains(proc.SessionId)) continue;
 
                         string name = proc.ProcessName;
@@ -362,29 +332,18 @@ namespace StudyLock.Service
                             continue;
                         }
 
-                        bool isBlocked;
-                        lock (_sync)
-                        {
-                            isBlocked = _engine != null && _engine.IsProcessBlacklisted(name);
-                        }
-
-                        if (isBlocked)
+                        if (_core != null && _core.IsProcessBlacklisted(name))
                         {
                             proc.Kill();
-                            WriteLog("Terminated blacklisted process in Study session: " + name + " (PID=" + proc.Id + ", Session=" + proc.SessionId + ")");
-                            lock (_sync)
+                            if (_logger != null)
                             {
-                                if (_engine != null)
-                                {
-                                    _engine.RecordBlockedApp(name, DateTime.Now);
-                                    PersistStateLocked();
-                                }
+                                _logger.Info("Terminated blacklisted process in Study session: " + name + " (PID=" + proc.Id + ", Session=" + proc.SessionId + ")");
                             }
+                            _core.RecordBlockedApp(name, DateTime.Now);
                         }
                     }
                     catch
                     {
-                        // 進程可能已自行退出或無法存取，忽略
                     }
                     finally
                     {
@@ -394,404 +353,7 @@ namespace StudyLock.Service
             }
             catch (Exception ex)
             {
-                WriteLog("Blacklist scan error: " + ex.Message);
-            }
-        }
-
-        private void PipeServerLoop()
-        {
-            while (!_stopping)
-            {
-                NamedPipeServerStream server = null;
-                try
-                {
-                    PipeSecurity ps = CreatePipeSecurity();
-                    server = new NamedPipeServerStream(
-                        StudyPaths.PipeName,
-                        PipeDirection.InOut,
-                        NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous,
-                        4096,
-                        4096,
-                        ps
-                    );
-
-                    server.WaitForConnection();
-                    if (_stopping)
-                    {
-                        server.Dispose();
-                        break;
-                    }
-
-                    NamedPipeServerStream accepted = server;
-                    server = null;
-                    ThreadPool.QueueUserWorkItem(delegate { HandlePipeClient(accepted); });
-                }
-                catch (Exception ex)
-                {
-                    if (server != null)
-                    {
-                        try { server.Dispose(); } catch { }
-                    }
-                    if (!_stopping)
-                    {
-                        WriteLog("Pipe server loop error: " + ex.Message);
-                        Thread.Sleep(500);
-                    }
-                }
-            }
-        }
-
-        private static PipeSecurity CreatePipeSecurity()
-        {
-            PipeSecurity ps = new PipeSecurity();
-            ps.AddAccessRule(new PipeAccessRule(
-                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                PipeAccessRights.FullControl,
-                AccessControlType.Allow));
-            ps.AddAccessRule(new PipeAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                PipeAccessRights.FullControl,
-                AccessControlType.Allow));
-            ps.AddAccessRule(new PipeAccessRule(
-                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-                PipeAccessRights.ReadWrite,
-                AccessControlType.Allow));
-            return ps;
-        }
-
-        private void HandlePipeClient(NamedPipeServerStream pipe)
-        {
-            int disconnectSessionAfterReply = -1;
-            try
-            {
-                using (pipe)
-                using (StreamReader reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, true))
-                using (StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true))
-                {
-                    writer.AutoFlush = true;
-                    string line = reader.ReadLine();
-                    if (string.IsNullOrWhiteSpace(line)) return;
-
-                    // 透過核心層 Impersonation 驗證真實呼叫者帳戶與權限（不可偽造）
-                    string callerUser = "";
-                    bool callerIsAdmin = false;
-                    int callerSessionId = -1;
-
-                    try
-                    {
-                        uint clientPid;
-                        if (GetNamedPipeClientProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out clientPid) && clientPid > 0)
-                        {
-                            using (Process clientProc = Process.GetProcessById((int)clientPid))
-                            {
-                                callerSessionId = clientProc.SessionId;
-                            }
-                        }
-                    }
-                    catch { }
-
-                    pipe.RunAsClient(delegate
-                    {
-                        using (WindowsIdentity id = WindowsIdentity.GetCurrent())
-                        {
-                            if (id != null)
-                            {
-                                callerUser = ExtractShortAccountName(id.Name);
-                                WindowsPrincipal wp = new WindowsPrincipal(id);
-                                callerIsAdmin = wp.IsInRole(WindowsBuiltInRole.Administrator);
-                            }
-                        }
-                    });
-
-                    IpcRequest req = JsonStorage.Deserialize<IpcRequest>(line);
-                    IpcResponse resp = ProcessRequest(req, callerUser, callerIsAdmin, callerSessionId, out disconnectSessionAfterReply);
-                    writer.WriteLine(JsonStorage.Serialize(resp));
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteLog("Pipe client error: " + ex.Message);
-            }
-
-            if (disconnectSessionAfterReply > 0)
-            {
-                Thread.Sleep(250);
-                Win32Interop.DisconnectSession(disconnectSessionAfterReply);
-            }
-        }
-
-        private IpcResponse ProcessRequest(
-            IpcRequest req,
-            string callerUser,
-            bool callerIsAdmin,
-            int callerSessionId,
-            out int disconnectSessionAfterReply)
-        {
-            disconnectSessionAfterReply = -1;
-            IpcResponse resp = new IpcResponse();
-            resp.ServerTimeIso = IsoTime.Format(DateTime.Now);
-
-            if (req == null || string.IsNullOrWhiteSpace(req.Action))
-            {
-                resp.Ok = false;
-                resp.Message = "無效指令。";
-                return resp;
-            }
-
-            lock (_sync)
-            {
-                bool zh = Strings.ResolveIsChinese(_engine.Config.UiLanguage);
-                bool isStudy = string.Equals(callerUser, _engine.Config.StudyAccountName, StringComparison.OrdinalIgnoreCase);
-                bool isMainOrAdmin = !isStudy && (callerIsAdmin || (!string.IsNullOrWhiteSpace(_engine.Config.MainAccountName) && string.Equals(callerUser, _engine.Config.MainAccountName, StringComparison.OrdinalIgnoreCase)));
-
-                switch (req.Action)
-                {
-                    case IpcActions.GetStatus:
-                        resp.Ok = true;
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        if (req.IncludeHistory)
-                        {
-                            resp.History = _engine.History;
-                        }
-                        return resp;
-
-                    case IpcActions.StartLock:
-                        if (!isMainOrAdmin)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "權限不足：只有主帳戶可以啟動溫書鎖定。", "Access denied: only the main account can start a study lock.");
-                            return resp;
-                        }
-                        if (_engine.State.IsLocked)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "目前已經處於溫書鎖定狀態。", "A study lock session is already active.");
-                            return resp;
-                        }
-                        if (string.IsNullOrWhiteSpace(_engine.Config.MainAccountName) && !string.IsNullOrWhiteSpace(callerUser))
-                        {
-                            _engine.Config.MainAccountName = callerUser;
-                        }
-                        string startErr;
-                        if (!_engine.StartLock(
-                            req.TargetSeconds,
-                            req.ClockMode,
-                            req.CustomFocusMinutes,
-                            req.CustomBreakMinutes,
-                            DateTime.Now,
-                            DateTime.UtcNow,
-                            out startErr))
-                        {
-                            resp.Ok = false;
-                            resp.Message = startErr;
-                            return resp;
-                        }
-                        _lastHeartbeatUtc = DateTime.MinValue;
-                        _suppressMainKickUntilUtc = DateTime.UtcNow.AddSeconds(6);
-                        PersistAllLocked();
-                        WriteLog(string.Format("Lock started by {0}: target={1}s, mode={2}, expires={3}",
-                            callerUser, _engine.State.TargetSeconds, _engine.State.ClockMode, _engine.State.ExpiresAtIso));
-
-                        disconnectSessionAfterReply = callerSessionId;
-                        resp.Ok = true;
-                        resp.Message = Strings.T(zh, "已啟動溫書鎖定，正在切換回登入畫面...", "Study lock started. Returning to sign-in screen...");
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.UpdateConfig:
-                        if (!isMainOrAdmin)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "權限不足：只有主帳戶可以修改設定。", "Access denied: only the main account can update settings.");
-                            return resp;
-                        }
-                        if (_engine.State.IsLocked)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "鎖定期間無法修改系統設定。", "Settings cannot be changed while locked.");
-                            return resp;
-                        }
-                        if (req.Config == null)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "缺少設定內容。", "Missing configuration payload.");
-                            return resp;
-                        }
-                        if (string.IsNullOrWhiteSpace(req.Config.MainAccountName))
-                        {
-                            req.Config.MainAccountName = !string.IsNullOrWhiteSpace(_engine.Config.MainAccountName)
-                                ? _engine.Config.MainAccountName
-                                : callerUser;
-                        }
-                        _engine.UpdateConfig(req.Config);
-                        PersistConfigLocked();
-                        WriteLog("Configuration updated by " + callerUser);
-                        resp.Ok = true;
-                        resp.Message = Strings.T(zh, "設定已儲存。", "Settings saved.");
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.Heartbeat:
-                        if (!isStudy)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "只有 Study 帳戶可提交活躍心跳。", "Only the Study account can send activity heartbeats.");
-                            return resp;
-                        }
-                        _lastHeartbeatUtc = DateTime.UtcNow;
-                        _lastIdleSeconds = Math.Max(0, req.IdleSeconds);
-                        _lastDesktopUnlocked = req.DesktopUnlocked;
-                        _lastMediaPlaying = req.MediaPlaying;
-                        _lastEmergencyDialogOpen = req.EmergencyDialogOpen;
-
-                        resp.Ok = true;
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.SkipBreak:
-                        if (!isStudy && !isMainOrAdmin)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "權限不足。", "Access denied.");
-                            return resp;
-                        }
-                        bool skipped = _engine.SkipBreak();
-                        if (skipped) PersistStateLocked();
-                        resp.Ok = skipped;
-                        resp.Message = skipped
-                            ? Strings.T(zh, "已跳過休息，繼續專注計時！", "Break skipped. Back to focus!")
-                            : Strings.T(zh, "目前並非休息階段。", "Not currently in a break.");
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.StartEmergency:
-                        if (!isStudy && !isMainOrAdmin)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "權限不足。", "Access denied.");
-                            return resp;
-                        }
-                        if (_engine.StartEmergency())
-                        {
-                            _lastEmergencyDialogOpen = true;
-                            PersistStateLocked();
-                            WriteLog("Emergency unlock cooldown started by " + callerUser + " (" + _engine.State.EmergencyRequiredSeconds + "s).");
-                            resp.Ok = true;
-                            resp.Message = Strings.T(zh, "已啟動緊急解鎖冷卻倒數。", "Emergency unlock cooldown started.");
-                        }
-                        else
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "目前並未鎖定。", "Not currently locked.");
-                        }
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.CancelEmergency:
-                        _engine.CancelEmergency();
-                        _lastEmergencyDialogOpen = false;
-                        PersistStateLocked();
-                        resp.Ok = true;
-                        resp.Message = Strings.T(zh, "已取消緊急解鎖冷卻。", "Emergency cooldown cancelled.");
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.CompleteEmergency:
-                        if (!isStudy && !isMainOrAdmin)
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "權限不足。", "Access denied.");
-                            return resp;
-                        }
-                        string emErr;
-                        if (_engine.CompleteEmergency(DateTime.Now, out emErr))
-                        {
-                            _lastEmergencyDialogOpen = false;
-                            PersistAllLocked();
-                            WriteLog("Emergency unlock COMPLETED by " + callerUser + ". Main account unlocked.");
-                            resp.Ok = true;
-                            resp.Message = Strings.T(zh, "已通過緊急冷卻，主帳戶已解鎖！", "Emergency cooldown completed. Main account unlocked!");
-                        }
-                        else
-                        {
-                            resp.Ok = false;
-                            resp.Message = emErr;
-                        }
-                        resp.State = _engine.State;
-                        resp.Config = _engine.Config;
-                        return resp;
-
-                    case IpcActions.SwitchUser:
-                        if (callerSessionId > 0)
-                        {
-                            disconnectSessionAfterReply = callerSessionId;
-                            resp.Ok = true;
-                            resp.Message = Strings.T(zh, "正在返回 Windows 登入畫面...", "Returning to Windows sign-in screen...");
-                        }
-                        else
-                        {
-                            resp.Ok = false;
-                            resp.Message = Strings.T(zh, "找不到目前使用者 Session。", "Current user session not found.");
-                        }
-                        resp.State = _engine.State;
-                        return resp;
-
-                    default:
-                        resp.Ok = false;
-                        resp.Message = Strings.T(zh, "未知指令：", "Unknown action: ") + req.Action;
-                        return resp;
-                }
-            }
-        }
-
-        private static string ExtractShortAccountName(string fullName)
-        {
-            if (string.IsNullOrEmpty(fullName)) return "";
-            int slash = fullName.LastIndexOf('\\');
-            if (slash >= 0 && slash + 1 < fullName.Length)
-            {
-                return fullName.Substring(slash + 1);
-            }
-            return fullName;
-        }
-
-        private void PersistConfigLocked()
-        {
-            try { JsonStorage.SaveAtomic(StudyPaths.ConfigPath, _engine.Config); } catch { }
-        }
-
-        private void PersistStateLocked()
-        {
-            try { JsonStorage.SaveAtomic(StudyPaths.StatePath, _engine.State); } catch { }
-        }
-
-        private void PersistAllLocked()
-        {
-            try { JsonStorage.SaveAtomic(StudyPaths.ConfigPath, _engine.Config); } catch { }
-            try { JsonStorage.SaveAtomic(StudyPaths.StatePath, _engine.State); } catch { }
-            try { JsonStorage.SaveAtomic(StudyPaths.HistoryPath, _engine.History); } catch { }
-        }
-
-        private static void WriteLog(string message)
-        {
-            try
-            {
-                Directory.CreateDirectory(StudyPaths.DataDir);
-                string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}{2}", DateTime.Now, message, Environment.NewLine);
-                File.AppendAllText(StudyPaths.LogPath, line, Encoding.UTF8);
-            }
-            catch
-            {
-                // 忽略日誌寫入失敗
+                if (_logger != null) _logger.Error("Blacklist scan error: " + ex.Message);
             }
         }
     }

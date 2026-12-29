@@ -19,6 +19,7 @@ namespace StudyLock.Shared
 
         private bool _hasLastTick;
         private DateTime _lastTickUtc;
+        private DateTime _emergencyStartedUtc;
 
         public LockEngine(AppConfig config, LockState state, List<StudyHistoryEntry> history)
         {
@@ -28,6 +29,7 @@ namespace StudyLock.Shared
             History = history ?? new List<StudyHistoryEntry>();
             _hasLastTick = false;
             _lastTickUtc = DateTime.MinValue;
+            _emergencyStartedUtc = DateTime.MinValue;
         }
 
         public static DateTime ComputeNextResetTime(DateTime nowLocal, int resetHour)
@@ -125,6 +127,7 @@ namespace StudyLock.Shared
             State.EmergencyActive = false;
             State.EmergencyElapsedSeconds = 0;
             State.EmergencyRequiredSeconds = Config.EmergencyCooldownSeconds;
+            _emergencyStartedUtc = DateTime.MinValue;
 
             Config.LastTargetMinutes = targetSeconds / 60;
             Config.LastClockMode = normalizedMode;
@@ -152,15 +155,12 @@ namespace StudyLock.Shared
             bool heartbeatFresh,
             int idleSeconds,
             bool mediaPlaying,
-            bool emergencyDialogOpen)
+            bool emergencyPingFresh)
         {
-            TickResult result = new TickResult();
-
             double delta = 0;
             if (_hasLastTick)
             {
                 double raw = (nowUtc - _lastTickUtc).TotalSeconds;
-                // 嚴格防止電腦睡眠／休眠或時鐘跳動送免費時間
                 if (raw > 0 && raw <= 3.0)
                 {
                     delta = raw;
@@ -168,6 +168,33 @@ namespace StudyLock.Shared
             }
             _lastTickUtc = nowUtc;
             _hasLastTick = true;
+
+            return TickWithDelta(
+                nowLocal,
+                nowUtc,
+                delta,
+                studySessionActive,
+                studyDesktopUnlocked,
+                heartbeatFresh,
+                idleSeconds,
+                mediaPlaying,
+                emergencyPingFresh
+            );
+        }
+
+        public TickResult TickWithDelta(
+            DateTime nowLocal,
+            DateTime nowUtc,
+            double monotonicDeltaSeconds,
+            bool studySessionActive,
+            bool studyDesktopUnlocked,
+            bool heartbeatFresh,
+            int idleSeconds,
+            bool mediaPlaying,
+            bool emergencyPingFresh)
+        {
+            TickResult result = new TickResult();
+            double delta = (monotonicDeltaSeconds > 0 && monotonicDeltaSeconds <= 3.0) ? monotonicDeltaSeconds : 0.0;
 
             if (!State.IsLocked)
             {
@@ -180,35 +207,43 @@ namespace StudyLock.Shared
                 return result;
             }
 
-            // 1. 優先檢查是否已到翌日凌晨 04:00 自動解鎖時間
+            // 1. 優先檢查每日重置時間（以 UTC 比較避免 DST 時區切換偏移）
             DateTime expiresAt;
-            if (IsoTime.TryParse(State.ExpiresAtIso, out expiresAt) && nowLocal >= expiresAt)
+            if (IsoTime.TryParse(State.ExpiresAtIso, out expiresAt))
             {
-                AppendHistory("ExpiredAtReset", nowLocal);
-                State.IsLocked = false;
-                State.InBreak = false;
-                State.PhaseElapsedSeconds = 0;
-                State.EmergencyActive = false;
-                State.EmergencyElapsedSeconds = 0;
-                State.Status = LockStatuses.Unlocked;
-                result.StateChanged = true;
-                result.JustExpired = true;
-                return result;
+                bool expired = (expiresAt.Kind == DateTimeKind.Utc)
+                    ? (nowUtc >= expiresAt)
+                    : (nowLocal >= expiresAt);
+
+                if (expired)
+                {
+                    AppendHistory("ExpiredAtReset", nowLocal);
+                    State.IsLocked = false;
+                    State.InBreak = false;
+                    State.PhaseElapsedSeconds = 0;
+                    State.EmergencyActive = false;
+                    State.EmergencyElapsedSeconds = 0;
+                    State.Status = LockStatuses.Unlocked;
+                    result.StateChanged = true;
+                    result.JustExpired = true;
+                    return result;
+                }
             }
 
-            // 2. 更新高阻力緊急解鎖伺服器端冷卻計時
+            // 2. 更新伺服器端緊急解鎖冷卻（由獨立 EMERGENCY_PING 驅動，含啟動後 4 秒緩衝避免競態）
             if (State.EmergencyActive)
             {
-                if (studySessionActive && studyDesktopUnlocked && heartbeatFresh)
+                bool inStartupGrace = _emergencyStartedUtc != DateTime.MinValue && (nowUtc - _emergencyStartedUtc).TotalSeconds <= 4.0;
+                if (studySessionActive && studyDesktopUnlocked)
                 {
-                    if (!emergencyDialogOpen)
+                    if (!emergencyPingFresh && !inStartupGrace)
                     {
-                        // 關閉緊急視窗即取消冷卻並歸零
                         State.EmergencyActive = false;
                         State.EmergencyElapsedSeconds = 0;
+                        _emergencyStartedUtc = DateTime.MinValue;
                         result.StateChanged = true;
                     }
-                    else if (delta > 0)
+                    else if (emergencyPingFresh && delta > 0)
                     {
                         State.EmergencyElapsedSeconds += delta;
                         if (State.EmergencyElapsedSeconds > State.EmergencyRequiredSeconds)
@@ -304,7 +339,7 @@ namespace StudyLock.Shared
             }
             result.StateChanged = true;
 
-            // 6. 優先檢查總目標是否已達成（達標即解鎖，不會強迫進入多餘休息段）
+            // 6. 優先檢查總目標是否已達成
             if (State.AccumulatedSeconds >= State.TargetSeconds)
             {
                 State.AccumulatedSeconds = State.TargetSeconds;
@@ -357,12 +392,41 @@ namespace StudyLock.Shared
             return true;
         }
 
-        public bool StartEmergency()
+        public bool IsValidEmergencyPhrase(string typedPhrase)
         {
-            if (!State.IsLocked) return false;
+            if (string.IsNullOrWhiteSpace(typedPhrase)) return false;
+            string trimmed = typedPhrase.Trim();
+
+            if (!string.IsNullOrWhiteSpace(Config.EmergencyConfirmPhrase))
+            {
+                return string.Equals(trimmed, Config.EmergencyConfirmPhrase.Trim(), StringComparison.Ordinal);
+            }
+
+            return string.Equals(trimmed, Strings.DefaultEmergencyPhrase(true), StringComparison.Ordinal) ||
+                   string.Equals(trimmed, Strings.DefaultEmergencyPhrase(false), StringComparison.Ordinal);
+        }
+
+        public bool StartEmergency(string typedPhrase, DateTime nowUtc, out string error)
+        {
+            error = "";
+            bool zh = Strings.ResolveIsChinese(Config.UiLanguage);
+
+            if (!State.IsLocked)
+            {
+                error = Strings.T(zh, "目前並未處於鎖定狀態。", "StudyLock is not currently locked.");
+                return false;
+            }
+
+            if (!IsValidEmergencyPhrase(typedPhrase))
+            {
+                error = Strings.T(zh, "確認句內容不符，請逐字完整輸入。", "Confirmation sentence does not match.");
+                return false;
+            }
+
             State.EmergencyActive = true;
             State.EmergencyElapsedSeconds = 0;
             State.EmergencyRequiredSeconds = Math.Max(60, Config.EmergencyCooldownSeconds);
+            _emergencyStartedUtc = nowUtc;
             return true;
         }
 
@@ -370,9 +434,10 @@ namespace StudyLock.Shared
         {
             State.EmergencyActive = false;
             State.EmergencyElapsedSeconds = 0;
+            _emergencyStartedUtc = DateTime.MinValue;
         }
 
-        public bool CompleteEmergency(DateTime nowLocal, out string error)
+        public bool CompleteEmergency(string typedPhrase, DateTime nowLocal, out string error)
         {
             error = "";
             bool zh = Strings.ResolveIsChinese(Config.UiLanguage);
@@ -384,6 +449,11 @@ namespace StudyLock.Shared
             if (!State.EmergencyActive)
             {
                 error = Strings.T(zh, "尚未啟動緊急解鎖冷卻倒數。", "Emergency cooldown has not been started.");
+                return false;
+            }
+            if (!IsValidEmergencyPhrase(typedPhrase))
+            {
+                error = Strings.T(zh, "確認句驗證失敗。", "Confirmation sentence verification failed.");
                 return false;
             }
             if (State.EmergencyElapsedSeconds < State.EmergencyRequiredSeconds)
@@ -401,6 +471,7 @@ namespace StudyLock.Shared
             State.PhaseElapsedSeconds = 0;
             State.EmergencyActive = false;
             State.EmergencyElapsedSeconds = 0;
+            _emergencyStartedUtc = DateTime.MinValue;
             State.Status = LockStatuses.Unlocked;
             return true;
         }

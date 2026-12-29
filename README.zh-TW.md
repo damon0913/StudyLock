@@ -36,11 +36,11 @@
 - **雙欄式啟動畫面（總時長＋番茄鐘）**：自由輸入總專注小時／分鐘（含 1–4 小時快捷掣），並可選擇 **連續計時**、**經典番茄鐘 `25-5`**、**深度番茄鐘 `50-10`** 或 **自訂專注／休息分鐘**。
 - **嚴格防掛機＋YouTube 教學片智能偵測**：
   - 一般溫書超過設定門檻（預設 **4 分鐘**）無鍵鼠操作、鎖屏（`Win+L`）、電腦休眠或關閉計時器即刻暫停，唔會偷送時間。
-  - 內建 Windows Core Audio 音訊電平（`IAudioMeterInformation`）＋全螢幕播放器偵測，睇 YouTube／教學影片時會自動切換為「影片計時中」繼續計時；連續超過 **30 分鐘**（可調）無任何操作先溫和提示確認仍在觀看，暫停影片即恢復 4 分鐘嚴格防掛機。
+  - 內建 Windows Core Audio 逐工作階段音訊偵測（`IAudioSessionManager2` + `IAudioMeterInformation`），**嚴格只計算 `Study` 帳戶自身進程發出嘅音訊**（主帳戶背景播歌絕不串音）；睇 YouTube／教學影片時自動切換為「影片計時中」，一旦暫停影片（即使全螢幕）於 5 秒防抖後即恢復 4 分鐘嚴格防掛機，並設有連續 **30 分鐘**（可調）無操作溫和覆核。
 - **番茄鐘休息體驗**：休息段唔需要郁滑鼠（方便起身飲水拉筋），唔計入總專注時長、支援一鍵「跳過休息」，期間主帳戶維持鎖定。
 - **Study 專用娛樂 App 黑名單**：可於主帳戶自訂黑名單（如 Steam、Discord、遊戲等），服務只針對 **`Study` Session** 自動關閉黑名單程式，絕不影響主帳戶背景開緊嘅程式。
 - **多層防呆與安全網**：
-  - 核心層 Named Pipe 身分驗證（`ImpersonateNamedPipeClient`）＋ NTFS ACL 鎖定 `C:\ProgramData\StudyLock`。
+  - 核心層 Named Pipe 身分與 SID 驗證（`ImpersonateNamedPipeClient`＋`Deny NetworkSid`＋`StudyLockUI.exe` 映像核驗＋64 KB 防 DoS 限長）＋ `File.Replace` 真原子存檔與 `.bak` 損毀自救＋ NTFS ACL 鎖定 `C:\ProgramData\StudyLock`。
   - **翌日凌晨 04:00 自動解鎖重置**（可自訂），絕唔會將自己永久鎖死。
   - **高阻力緊急解鎖**：必須禁用貼上手動輸入長確認句，再保持視窗開啟等完 **15 分鐘** 伺服器冷卻倒數（中途關閉視窗即歸零）。
 - **繁體中文／English 雙語介面**：自動跟隨 Windows 顯示語言，亦可於「系統設定」即時切換。

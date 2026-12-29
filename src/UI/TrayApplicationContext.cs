@@ -1,7 +1,8 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Media;
+using System.Security.Principal;
+using System.Threading;
 using System.Windows.Forms;
 using StudyLock.Shared;
 
@@ -9,9 +10,15 @@ namespace StudyLock.UI
 {
     public class TrayApplicationContext : ApplicationContext
     {
+        private readonly SynchronizationContext _uiSync;
+        private readonly string _currentUserSid;
+        private readonly ContextMenuStrip _contextMenu;
         private readonly NotifyIcon _trayIcon;
-        private readonly Timer _pollTimer;
+        private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly MediaDetector _mediaDetector = new MediaDetector();
+
+        private readonly EventWaitHandle _openDashEvent;
+        private readonly RegisteredWaitHandle _openDashWaitReg;
 
         private readonly ToolStripMenuItem _miStatusHeader;
         private readonly ToolStripMenuItem _miOpenDashboard;
@@ -28,6 +35,7 @@ namespace StudyLock.UI
         private AppConfig _config = new AppConfig();
         private LockState _lastState = new LockState();
         private bool _zh;
+        private bool _configKnown;
         private bool _isStudyUser;
         private bool _userHidPill;
         private bool _initializedSeqs;
@@ -35,6 +43,8 @@ namespace StudyLock.UI
         private int _lastPhaseSeq;
         private int _lastCompletionSeq;
         private bool _shortcutChecked;
+        private int _pollBusyFlag;
+        private volatile bool _disposing;
 
         private System.Drawing.Icon _iconGreen;
         private System.Drawing.Icon _iconCyan;
@@ -42,8 +52,15 @@ namespace StudyLock.UI
         private System.Drawing.Icon _iconAmber;
         private System.Drawing.Icon _iconBlue;
 
-        public TrayApplicationContext()
+        public TrayApplicationContext(string openDashEventName)
         {
+            if (SynchronizationContext.Current == null)
+            {
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            }
+            _uiSync = SynchronizationContext.Current;
+            _currentUserSid = GetCurrentUserSid();
+
             _iconGreen = Theme.CreateTrayIcon(Theme.Success, "S");
             _iconCyan = Theme.CreateTrayIcon(Theme.MediaCyan, "▶");
             _iconTeal = Theme.CreateTrayIcon(Theme.BreakTeal, "☕");
@@ -51,51 +68,51 @@ namespace StudyLock.UI
             _iconBlue = Theme.CreateTrayIcon(Theme.Accent, "S");
 
             _zh = Strings.ResolveIsChinese(UiLanguages.Auto);
-            _isStudyUser = string.Equals(Environment.UserName, "Study", StringComparison.OrdinalIgnoreCase);
 
-            ContextMenuStrip menu = new ContextMenuStrip();
+            _contextMenu = new ContextMenuStrip();
 
             _miStatusHeader = new ToolStripMenuItem("StudyLock");
             _miStatusHeader.Enabled = false;
-            menu.Items.Add(_miStatusHeader);
-            menu.Items.Add(new ToolStripSeparator());
+            _contextMenu.Items.Add(_miStatusHeader);
+            _contextMenu.Items.Add(new ToolStripSeparator());
 
             _miOpenDashboard = new ToolStripMenuItem();
             _miOpenDashboard.Click += delegate { OpenDashboard(); };
-            menu.Items.Add(_miOpenDashboard);
+            _contextMenu.Items.Add(_miOpenDashboard);
 
             _miOpenStudyFolder = new ToolStripMenuItem();
             _miOpenStudyFolder.Visible = false;
-            _miOpenStudyFolder.Click += delegate { OpenStudyFolder(); };
-            menu.Items.Add(_miOpenStudyFolder);
+            _miOpenStudyFolder.Click += delegate { Theme.OpenFolderSafely(_config.StudyFolderPath, _zh); };
+            _contextMenu.Items.Add(_miOpenStudyFolder);
 
             _miTogglePill = new ToolStripMenuItem();
+            _miTogglePill.Visible = false;
             _miTogglePill.Click += delegate { ToggleFloatingPill(); };
-            menu.Items.Add(_miTogglePill);
+            _contextMenu.Items.Add(_miTogglePill);
 
             _miSkipBreak = new ToolStripMenuItem();
             _miSkipBreak.Visible = false;
-            _miSkipBreak.Click += delegate { SendSkipBreak(); };
-            menu.Items.Add(_miSkipBreak);
+            _miSkipBreak.Click += delegate { SendSkipBreakAsync(); };
+            _contextMenu.Items.Add(_miSkipBreak);
 
-            menu.Items.Add(new ToolStripSeparator());
+            _contextMenu.Items.Add(new ToolStripSeparator());
 
             _miSwitchMain = new ToolStripMenuItem();
             _miSwitchMain.Visible = false;
-            _miSwitchMain.Click += delegate { RequestSwitchUser(); };
-            menu.Items.Add(_miSwitchMain);
+            _miSwitchMain.Click += delegate { RequestSwitchUserAsync(); };
+            _contextMenu.Items.Add(_miSwitchMain);
 
             _miEmergency = new ToolStripMenuItem();
             _miEmergency.Visible = false;
             _miEmergency.Click += delegate { OpenEmergencyDialog(); };
-            menu.Items.Add(_miEmergency);
+            _contextMenu.Items.Add(_miEmergency);
 
             ApplyMenuLocalization();
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = _iconBlue;
             _trayIcon.Text = "StudyLock";
-            _trayIcon.ContextMenuStrip = menu;
+            _trayIcon.ContextMenuStrip = _contextMenu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate
             {
@@ -103,22 +120,46 @@ namespace StudyLock.UI
                 else OpenDashboard();
             };
 
-            if (_isStudyUser)
+            // 註冊桌面捷徑單實例喚醒事件（確保全 Session 只有一個 MainDashboardForm）
+            if (!string.IsNullOrEmpty(openDashEventName))
             {
-                _miOpenDashboard.Visible = false;
-                EnsurePillCreated();
-            }
-            else
-            {
-                _miTogglePill.Visible = false;
+                try
+                {
+                    _openDashEvent = new EventWaitHandle(false, EventResetMode.AutoReset, openDashEventName);
+                    _openDashWaitReg = ThreadPool.RegisterWaitForSingleObject(
+                        _openDashEvent,
+                        delegate
+                        {
+                            if (_disposing) return;
+                            _uiSync.Post(delegate { if (!_disposing) OpenDashboard(); }, null);
+                        },
+                        null,
+                        -1,
+                        false
+                    );
+                }
+                catch { }
             }
 
-            _pollTimer = new Timer();
+            _pollTimer = new System.Windows.Forms.Timer();
             _pollTimer.Interval = 1000;
-            _pollTimer.Tick += OnPollTick;
+            _pollTimer.Tick += OnPollTimerTick;
             _pollTimer.Start();
 
-            OnPollTick(this, EventArgs.Empty);
+            TriggerBackgroundPoll();
+        }
+
+        private static string GetCurrentUserSid()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    if (id != null && id.User != null) return id.User.Value;
+                }
+            }
+            catch { }
+            return "";
         }
 
         private void ApplyMenuLocalization()
@@ -150,12 +191,12 @@ namespace StudyLock.UI
                 _userHidPill = true;
                 _pillForm.Hide();
             };
-            _pillForm.SkipBreakRequested += delegate { SendSkipBreak(); };
+            _pillForm.SkipBreakRequested += delegate { SendSkipBreakAsync(); };
             _pillForm.DoubleClickAction += delegate
             {
                 if (_lastState != null && !_lastState.IsLocked)
                 {
-                    RequestSwitchUser();
+                    RequestSwitchUserAsync();
                 }
             };
         }
@@ -176,28 +217,68 @@ namespace StudyLock.UI
             }
         }
 
-        private void OnPollTick(object sender, EventArgs e)
+        private void OnPollTimerTick(object sender, EventArgs e)
         {
-            IpcResponse resp;
+            TriggerBackgroundPoll();
+        }
 
-            if (_isStudyUser)
-            {
-                IpcRequest hb = new IpcRequest();
-                hb.Action = IpcActions.Heartbeat;
-                hb.IdleSeconds = Win32Interop.GetIdleSeconds();
-                hb.DesktopUnlocked = Win32Interop.IsCurrentDesktopUnlocked();
-                hb.MediaPlaying = _mediaDetector.IsMediaActivelyPlaying();
-                hb.EmergencyDialogOpen =
-                    (_emergencyForm != null && !_emergencyForm.IsDisposed && _emergencyForm.Visible && _emergencyForm.IsCoolingDown)
-                    || EmergencyUnlockForm.IsAnyEmergencyCooldownActive();
-                resp = IpcClient.Send(hb, 800);
-            }
-            else
-            {
-                resp = IpcClient.Send(new IpcRequest { Action = IpcActions.GetStatus }, 800);
-            }
+        private void TriggerBackgroundPoll()
+        {
+            if (_disposing) return;
+            if (Interlocked.CompareExchange(ref _pollBusyFlag, 1, 0) != 0) return;
 
-            if (!resp.Ok || resp.State == null)
+            // 首輪或尚未確認設定時先用 GET_STATUS 取得真實 StudyAccountSid / StudyAccountName，徹底避免自訂帳戶名陷入 Offline 死鎖！
+            bool sendHeartbeat = _configKnown && _isStudyUser;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                IpcResponse resp = null;
+                try
+                {
+                    if (sendHeartbeat)
+                    {
+                        IpcRequest hb = new IpcRequest();
+                        hb.Action = IpcActions.Heartbeat;
+                        hb.IdleSeconds = Win32Interop.GetIdleSeconds();
+                        hb.DesktopUnlocked = Win32Interop.IsCurrentDesktopUnlocked();
+                        hb.MediaPlaying = _mediaDetector.IsMediaActivelyPlaying();
+                        hb.IncludeConfig = true;
+                        resp = IpcClient.Send(hb, 900);
+
+                        // 若服務端剛變更 StudyAccountName 而拒絕心跳，即刻回退一次 GET_STATUS 重新同步角色
+                        if (!resp.Ok)
+                        {
+                            IpcResponse fallback = IpcClient.Send(new IpcRequest { Action = IpcActions.GetStatus, IncludeConfig = true }, 900);
+                            if (fallback.Ok) resp = fallback;
+                        }
+                    }
+                    else
+                    {
+                        resp = IpcClient.Send(new IpcRequest { Action = IpcActions.GetStatus, IncludeConfig = true }, 900);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    resp = new IpcResponse { Ok = false, Message = ex.Message };
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _pollBusyFlag, 0);
+                }
+
+                if (!_disposing)
+                {
+                    _uiSync.Post(delegate
+                    {
+                        if (!_disposing) ApplyPollResponseOnUiThread(resp);
+                    }, null);
+                }
+            });
+        }
+
+        private void ApplyPollResponseOnUiThread(IpcResponse resp)
+        {
+            if (resp == null || !resp.Ok || resp.State == null)
             {
                 _miStatusHeader.Text = Strings.T(_zh, "StudyLockService 未連線", "StudyLockService Offline");
                 _trayIcon.Icon = _iconAmber;
@@ -212,8 +293,18 @@ namespace StudyLock.UI
             if (resp.Config != null)
             {
                 _config = resp.Config;
+                _configKnown = true;
                 _zh = Strings.ResolveIsChinese(_config.UiLanguage);
-                _isStudyUser = string.Equals(Environment.UserName, _config.StudyAccountName, StringComparison.OrdinalIgnoreCase);
+
+                if (!string.IsNullOrWhiteSpace(_config.StudyAccountSid) && !string.IsNullOrWhiteSpace(_currentUserSid))
+                {
+                    _isStudyUser = string.Equals(_currentUserSid, _config.StudyAccountSid, StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    _isStudyUser = string.Equals(Environment.UserName ?? "", _config.StudyAccountName, StringComparison.OrdinalIgnoreCase);
+                }
+
                 _miOpenDashboard.Visible = !_isStudyUser;
                 _miTogglePill.Visible = _isStudyUser;
                 ApplyMenuLocalization();
@@ -241,11 +332,6 @@ namespace StudyLock.UI
             }
 
             UpdateTrayAndPill(st);
-
-            if (_emergencyForm != null && !_emergencyForm.IsDisposed && _emergencyForm.Visible)
-            {
-                _emergencyForm.UpdateFromState(st);
-            }
         }
 
         private void HandleNotifications(LockState st)
@@ -312,7 +398,7 @@ namespace StudyLock.UI
                 );
                 if (res == DialogResult.Yes)
                 {
-                    RequestSwitchUser();
+                    RequestSwitchUserAsync();
                 }
             }
         }
@@ -394,7 +480,10 @@ namespace StudyLock.UI
             else
             {
                 _dashboardForm.Show();
-                _dashboardForm.WindowState = FormWindowState.Normal;
+                if (_dashboardForm.WindowState == FormWindowState.Minimized)
+                {
+                    _dashboardForm.WindowState = FormWindowState.Normal;
+                }
                 _dashboardForm.Activate();
             }
         }
@@ -410,26 +499,24 @@ namespace StudyLock.UI
             _emergencyForm.Show();
         }
 
-        private void SendSkipBreak()
+        private static void SendSkipBreakAsync()
         {
-            IpcClient.Send(new IpcRequest { Action = IpcActions.SkipBreak }, 1500);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                IpcClient.Send(new IpcRequest { Action = IpcActions.SkipBreak }, 1500);
+            });
         }
 
-        private void RequestSwitchUser()
+        private static void RequestSwitchUserAsync()
         {
-            IpcResponse resp = IpcClient.Send(new IpcRequest { Action = IpcActions.SwitchUser }, 2000);
-            if (!resp.Ok)
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                Win32Interop.LockWorkStation();
-            }
-        }
-
-        private void OpenStudyFolder()
-        {
-            if (!string.IsNullOrWhiteSpace(_config.StudyFolderPath) && Directory.Exists(_config.StudyFolderPath))
-            {
-                Process.Start("explorer.exe", "\"" + _config.StudyFolderPath + "\"");
-            }
+                IpcResponse resp = IpcClient.Send(new IpcRequest { Action = IpcActions.SwitchUser }, 2000);
+                if (!resp.Ok)
+                {
+                    Win32Interop.LockWorkStation();
+                }
+            });
         }
 
         private static string TruncateTip(string text)
@@ -440,15 +527,31 @@ namespace StudyLock.UI
 
         protected override void Dispose(bool disposing)
         {
+            _disposing = true;
             if (disposing)
             {
-                if (_pollTimer != null) _pollTimer.Dispose();
+                if (_pollTimer != null)
+                {
+                    _pollTimer.Stop();
+                    _pollTimer.Dispose();
+                }
+                if (_openDashWaitReg != null)
+                {
+                    try { _openDashWaitReg.Unregister(null); } catch { }
+                }
+                if (_openDashEvent != null)
+                {
+                    try { _openDashEvent.Dispose(); } catch { }
+                }
                 if (_trayIcon != null)
                 {
                     _trayIcon.Visible = false;
                     _trayIcon.Dispose();
                 }
-                if (_pillForm != null) _pillForm.Dispose();
+                if (_contextMenu != null) _contextMenu.Dispose();
+                if (_pillForm != null && !_pillForm.IsDisposed) _pillForm.Dispose();
+                if (_emergencyForm != null && !_emergencyForm.IsDisposed) _emergencyForm.Dispose();
+                if (_dashboardForm != null && !_dashboardForm.IsDisposed) _dashboardForm.Dispose();
                 if (_iconGreen != null) _iconGreen.Dispose();
                 if (_iconCyan != null) _iconCyan.Dispose();
                 if (_iconTeal != null) _iconTeal.Dispose();

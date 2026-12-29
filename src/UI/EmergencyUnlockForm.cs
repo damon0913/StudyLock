@@ -54,29 +54,10 @@ namespace StudyLock.UI
         private Button _btnConfirmUnlock;
         private Button _btnCancel;
 
-        private bool _coolingDown;
+        private volatile bool _coolingDown;
         private bool _unlockedSuccess;
-        private Mutex _cooldownMutex;
-        private System.Windows.Forms.Timer _refreshTimer;
-
-        public const string CooldownMutexName = @"Local\StudyLockUI_EmergencyCooldownActive";
-
-        public bool IsCoolingDown { get { return _coolingDown; } }
-
-        public static bool IsAnyEmergencyCooldownActive()
-        {
-            Mutex existing = null;
-            try
-            {
-                if (Mutex.TryOpenExisting(CooldownMutexName, out existing))
-                {
-                    existing.Dispose();
-                    return true;
-                }
-            }
-            catch { }
-            return false;
-        }
+        private int _pingBusyFlag;
+        private System.Windows.Forms.Timer _pingTimer;
 
         public EmergencyUnlockForm(AppConfig config)
         {
@@ -112,8 +93,8 @@ namespace StudyLock.UI
 
             Label lblDesc = new Label();
             lblDesc.Text = _zh
-                ? string.Format("步驟 1：請逐字手動輸入以下確認句（已停用複製貼上）。\r\n步驟 2：啟動後必須保持此視窗開啟，等待 {0} 分鐘伺服器冷卻倒數歸零先可解鎖。", _cooldownMinutes)
-                : string.Format("Step 1: Type the confirmation sentence below manually (copy/paste is disabled).\r\nStep 2: Keep this window open for the {0}-minute server-side cooldown before unlocking.", _cooldownMinutes);
+                ? string.Format("步驟 1：請逐字手動輸入以下確認句（已停用複製貼上，由伺服器核對）。\r\n步驟 2：啟動後必須保持此視窗開啟，等待 {0} 分鐘伺服器冷卻倒數歸零先可解鎖。", _cooldownMinutes)
+                : string.Format("Step 1: Type the confirmation sentence below manually (verified on server; paste disabled).\r\nStep 2: Keep this window open for the {0}-minute server-side cooldown before unlocking.", _cooldownMinutes);
             lblDesc.ForeColor = Theme.TextMuted;
             lblDesc.Location = new Point(24, 52);
             lblDesc.Size = new Size(520, 44);
@@ -233,41 +214,63 @@ namespace StudyLock.UI
 
         private void OnStartCooldownClick(object sender, EventArgs e)
         {
-            IpcResponse resp = IpcClient.Send(new IpcRequest { Action = IpcActions.StartEmergency }, 2000);
+            string typed = _txtInput.Text.Trim();
+            IpcRequest req = new IpcRequest
+            {
+                Action = IpcActions.StartEmergency,
+                ConfirmPhrase = typed
+            };
+
+            IpcResponse resp = IpcClient.Send(req, 2000);
             if (!resp.Ok)
             {
-                MessageBox.Show(resp.Message, "StudyLock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, resp.Message, "StudyLock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             _coolingDown = true;
-            try
-            {
-                bool createdNew;
-                _cooldownMutex = new Mutex(true, CooldownMutexName, out createdNew);
-            }
-            catch { }
-
-            if (_refreshTimer == null)
-            {
-                _refreshTimer = new System.Windows.Forms.Timer();
-                _refreshTimer.Interval = 1000;
-                _refreshTimer.Tick += delegate
-                {
-                    if (!_coolingDown) return;
-                    IpcResponse stResp = IpcClient.Send(new IpcRequest { Action = IpcActions.GetStatus }, 800);
-                    if (stResp.Ok && stResp.State != null)
-                    {
-                        UpdateFromState(stResp.State);
-                    }
-                };
-            }
-            _refreshTimer.Start();
-
             _txtInput.ReadOnly = true;
             _btnStartCooldown.Enabled = false;
             _lblCountdown.ForeColor = Theme.Warning;
+
+            if (_pingTimer == null)
+            {
+                _pingTimer = new System.Windows.Forms.Timer();
+                _pingTimer.Interval = 1000;
+                _pingTimer.Tick += OnPingTimerTick;
+            }
+            _pingTimer.Start();
+
             UpdateFromState(resp.State);
+        }
+
+        private void OnPingTimerTick(object sender, EventArgs e)
+        {
+            if (!_coolingDown || IsDisposed) return;
+            if (Interlocked.CompareExchange(ref _pingBusyFlag, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    IpcResponse resp = IpcClient.Send(new IpcRequest { Action = IpcActions.EmergencyPing }, 1200);
+                    if (resp.Ok && resp.State != null && !IsDisposed && IsHandleCreated)
+                    {
+                        try
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                if (!IsDisposed) UpdateFromState(resp.State);
+                            });
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _pingBusyFlag, 0);
+                }
+            });
         }
 
         public void UpdateFromState(LockState state)
@@ -278,7 +281,22 @@ namespace StudyLock.UI
             {
                 _coolingDown = false;
                 _unlockedSuccess = true;
+                StopPingTimer();
                 Close();
+                return;
+            }
+
+            // 若伺服器端取消或重設咗緊急冷卻（例如曾鎖屏中斷），同步重設表單避免卡死喺 15:00
+            if (!state.EmergencyActive)
+            {
+                _coolingDown = false;
+                StopPingTimer();
+                _txtInput.ReadOnly = false;
+                _progressBar.Value = 0;
+                _lblCountdown.Text = Strings.T(_zh, "冷卻已中斷，請重新啟動", "Cooldown interrupted — please restart");
+                _lblCountdown.ForeColor = Theme.Danger;
+                _btnConfirmUnlock.Enabled = false;
+                OnInputChanged(this, EventArgs.Empty);
                 return;
             }
 
@@ -306,17 +324,25 @@ namespace StudyLock.UI
 
         private void OnConfirmUnlockClick(object sender, EventArgs e)
         {
-            IpcResponse resp = IpcClient.Send(new IpcRequest { Action = IpcActions.CompleteEmergency }, 2000);
+            IpcRequest req = new IpcRequest
+            {
+                Action = IpcActions.CompleteEmergency,
+                ConfirmPhrase = _txtInput.Text.Trim()
+            };
+
+            IpcResponse resp = IpcClient.Send(req, 2000);
             if (!resp.Ok)
             {
-                MessageBox.Show(resp.Message, "StudyLock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, resp.Message, "StudyLock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             _coolingDown = false;
             _unlockedSuccess = true;
+            StopPingTimer();
 
             DialogResult switchNow = MessageBox.Show(
+                this,
                 Strings.T(
                     _zh,
                     "主帳戶（Main Account）已緊急解鎖！\r\n是否立即返回 Windows 登入畫面切換回 Main Account？",
@@ -334,29 +360,26 @@ namespace StudyLock.UI
             Close();
         }
 
-        private void ReleaseCooldownResources()
+        private void StopPingTimer()
         {
-            if (_refreshTimer != null)
+            if (_pingTimer != null)
             {
-                _refreshTimer.Stop();
-                _refreshTimer.Dispose();
-                _refreshTimer = null;
-            }
-            if (_cooldownMutex != null)
-            {
-                try { _cooldownMutex.ReleaseMutex(); } catch { }
-                try { _cooldownMutex.Dispose(); } catch { }
-                _cooldownMutex = null;
+                _pingTimer.Stop();
+                _pingTimer.Dispose();
+                _pingTimer = null;
             }
         }
 
         private void OnEmergencyFormClosing(object sender, FormClosingEventArgs e)
         {
-            ReleaseCooldownResources();
+            StopPingTimer();
             if (_coolingDown && !_unlockedSuccess)
             {
                 _coolingDown = false;
-                IpcClient.Send(new IpcRequest { Action = IpcActions.CancelEmergency }, 1500);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    IpcClient.Send(new IpcRequest { Action = IpcActions.CancelEmergency }, 1200);
+                });
             }
         }
     }
