@@ -104,7 +104,7 @@ if (-not $existingStudy) {
 try {
     Add-LocalGroupMember -SID "S-1-5-32-545" -Member $StudyAccount -ErrorAction Stop
 } catch {
-    if ($_.FullyQualifiedErrorId -notmatch "MemberAlreadyExists" -and $_.Exception.Message -notmatch "1378") {
+    if ($_.Exception.GetType().Name -ne "MemberExistsException" -and $_.FullyQualifiedErrorId -notmatch "MemberExists") {
         throw
     }
 }
